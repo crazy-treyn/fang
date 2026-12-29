@@ -1,0 +1,328 @@
+namespace fang.tds
+
+priv fn lr_b_varchar(mut out: std.bytes.Bytes, text: str) {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    out.push_byte(units.len().to_u8())
+    for unit in units {
+        out.push_u16_le(unit)
+    }
+}
+
+priv fn lr_us_varchar(mut out: std.bytes.Bytes, text: str) {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    out.push_u16_le(units.len().to_u16())
+    for unit in units {
+        out.push_u16_le(unit)
+    }
+}
+
+priv fn lr_b_varbyte(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte(data.len().to_u8())
+    out.push_bytes(data)
+}
+
+priv fn lr_message(token: u8, number: u32, state: u8, class: u8, message: str, server: str, proc: str, line: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(128u64)
+    body.push_u32_le(number)
+    body.push_byte(state)
+    body.push_byte(class)
+    lr_us_varchar(mut body, message)
+    lr_b_varchar(mut body, server)
+    lr_b_varchar(mut body, proc)
+    body.push_u32_le(line)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(token)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn lr_loginack(tds_version: u32, prog: str, major: u8, minor: u8, build: u16) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    body.push_byte(1u8) // SQL_TSQL
+    body.push_u32_be(tds_version)
+    lr_b_varchar(mut body, prog)
+    body.push_byte(major)
+    body.push_byte(minor)
+    body.push_byte(((build >> 8u16) & 0xFFu16).to_u8())
+    body.push_byte((build & 0xFFu16).to_u8())
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(LOGIN_REPLY_TOKEN_LOGINACK)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn lr_feature_ack(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64 + data.len())
+    out.push_byte(LOGIN_REPLY_TOKEN_FEATUREEXTACK)
+    out.push_byte(LOGIN_REPLY_FEATURE_FEDAUTH)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    out.push_byte(LOGIN_REPLY_FEATURE_TERMINATOR)
+    out.into_vec()
+}
+
+priv fn lr_env_database(new_db: str, old_db: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    body.push_byte(ENV_DATABASE)
+    lr_b_varchar(mut body, new_db)
+    lr_b_varchar(mut body, old_db)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(TOKEN_ENVCHANGE)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn lr_env_packet_size(new_size: str, old_size: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(32u64)
+    body.push_byte(ENV_PACKET_SIZE)
+    lr_b_varchar(mut body, new_size)
+    lr_b_varchar(mut body, old_size)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(TOKEN_ENVCHANGE)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn lr_env_txn(change_type: u8, descriptor: u64, begin: bool) -> Vec<u8> {
+    let desc = std.bytes.Bytes.with_capacity(8u64)
+    desc.push_u64_le(descriptor)
+    let body = std.bytes.Bytes.with_capacity(24u64)
+    body.push_byte(change_type)
+    if begin {
+        lr_b_varbyte(mut body, desc.view_of())
+        lr_b_varbyte(mut body, [])
+    } else {
+        lr_b_varbyte(mut body, [])
+        lr_b_varbyte(mut body, desc.view_of())
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(TOKEN_ENVCHANGE)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn lr_env_routing(server: str, port: u16) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(server)
+    let route_len = 5u64 + units.len() * 2u64
+    let body = std.bytes.Bytes.with_capacity(route_len + 8u64)
+    body.push_byte(ENV_ROUTING)
+    body.push_u16_le(route_len.to_u16())
+    body.push_byte(0u8) // protocol TCP
+    body.push_u16_le(port)
+    body.push_u16_le(units.len().to_u16())
+    for unit in units {
+        body.push_u16_le(unit)
+    }
+    body.push_u16_le(0u16) // old value
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(TOKEN_ENVCHANGE)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn lr_done(status: u16, cur_cmd: u16, row_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(13u64)
+    out.push_byte(LOGIN_REPLY_TOKEN_DONE)
+    out.push_u16_le(status)
+    out.push_u16_le(cur_cmd)
+    out.push_u64_le(row_count)
+    out.into_vec()
+}
+
+priv fn lr_one(byte: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1u64)
+    out.push_byte(byte)
+    out.into_vec()
+}
+
+priv fn lr_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let total: u64 = 0u64
+    for part in parts {
+        total += part.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for part in parts {
+        out.push_bytes(part.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn lr_expect_error(src: [u8], limits: fang.core.Limits, expect: LoginReplyExpectations) -> LoginReplyError {
+    try {
+        let _ = login_reply_decode(src, limits, expect)?
+        LoginReplyError { kind: .Empty, at: 0 }
+    } catch {
+        e => e,
+    }
+}
+
+test "SQL auth login reply decodes INFO, ENVCHANGE, LOGINACK, transaction and DONE" {
+    let desc: u64 = 0x0102_0304_0506_0708u64
+    let info = lr_message(TOKEN_INFO, 5701u32, 1u8, 0u8, "Changed database context to 'appdb'.", "SQLSRV", "", 2u32)
+    let env_db = lr_env_database("appdb", "master")
+    let env_size = lr_env_packet_size("8192", "4096")
+    let env_begin = lr_env_txn(ENV_BEGIN_TRANSACTION, desc, true)
+    let ack = lr_loginack(0x7400_0004u32, "Microsoft SQL Server", 16u8, 0u8, 1000u16)
+    let done = lr_done(0x0010u16, 0u16, 0u64)
+    let stream = lr_concat([info, env_db, env_size, env_begin.clone(), ack.clone(), done.clone()])
+
+    let reply = try {
+        login_reply_decode(
+            stream.view_of(),
+            fang.core.Limits {},
+            LoginReplyExpectations {},
+        )?
+    } catch {
+        e => { dbg(e); fail e }
+    }
+    assert reply.outcome is .Authenticated
+    assert reply.errors.len() == 0u64
+    assert reply.info.len() == 1u64
+    assert reply.info[0].number == 5701u32
+    assert reply.info[0].state == 1u8
+    assert reply.info[0].class == 0u8
+    assert reply.info[0].message == "Changed database context to 'appdb'."
+    assert reply.info[0].server_name == "SQLSRV"
+    assert reply.info[0].proc_name == ""
+    assert reply.info[0].line == 2u32
+    assert reply.env_changes.len() == 3u64
+    assert reply.packet_size == .Some(8192u64)
+    assert reply.transaction_descriptor == desc
+    let a = match reply.login_ack {
+        .Some(a) => a,
+        .None => fail LoginReplyError { kind: .MissingLoginAck, at: 0 },
+    }
+    assert a.tds_version == 0x7400_0004u32
+    assert a.interface == .SqlTsql
+    assert a.prog_name_chars == 20u64
+    assert a.prog_major == 16u8
+    assert a.prog_minor == 0u8
+    assert a.prog_build == 1000u16
+    assert reply.done.row_count == 0u64
+
+    // Commit clears the active transaction descriptor.
+    let commit = lr_env_txn(ENV_COMMIT_TRANSACTION, desc, false)
+    let stream2 = lr_concat([env_begin.clone(), commit, ack.clone(), done.clone()])
+    let reply2 = login_reply_decode(stream2.view_of(), fang.core.Limits {}, LoginReplyExpectations {})?
+    assert reply2.transaction_descriptor == 0u64
+}
+
+test "SQL auth login failure returns structured ERROR with message, server, proc and line" {
+    let err_token = lr_message(
+        TOKEN_ERROR,
+        18456u32,
+        1u8,
+        14u8,
+        "Login failed for user 'sa'.",
+        "SQLSRV",
+        "login",
+        42u32,
+    )
+    let done = lr_done(0x0002u16, 0u16, 0u64)
+    let stream = lr_concat([err_token, done])
+    let reply = try {
+        login_reply_decode(stream.view_of(), fang.core.Limits {}, LoginReplyExpectations {})?
+    } catch {
+        e => { dbg(e); fail e }
+    }
+    assert reply.outcome is .Failed
+    assert reply.errors.len() == 1u64
+    let e = reply.errors[0]
+    assert e.number == 18456u32
+    assert e.state == 1u8
+    assert e.class == 14u8
+    assert e.message == "Login failed for user 'sa'."
+    assert e.server_name == "SQLSRV"
+    assert e.proc_name == "login"
+    assert e.line == 42u32
+    assert reply.login_ack is .None
+}
+
+test "Entra strict login reply validates FEDAUTH nonce echo, routing and versions" {
+    let nonce = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let ack = lr_loginack(0x0800_0000u32, "Microsoft SQL Server", 16u8, 0u8, 1000u16)
+    let feat = lr_feature_ack(nonce.view_of())
+    let done = lr_done(0x0010u16, 0u16, 0u64)
+    let stream = lr_concat([ack.clone(), feat.clone(), done.clone()])
+    let expect = LoginReplyExpectations { client_nonce: .Some(nonce), require_fedauth: true }
+    let reply = login_reply_decode(stream.view_of(), fang.core.Limits {}, expect)?
+    assert reply.outcome is .Authenticated
+    let fa = match reply.fed_auth_ack {
+        .Some(v) => v,
+        .None => fail LoginReplyError { kind: .MissingFedAuthAck, at: 0 },
+    }
+    assert fa.nonce_echoed
+    assert fa.data_bytes == 32u64
+
+    // Wrong nonce echo fails closed.
+    let other = std.bytes.of_str("fedcba9876543210fedcba9876543210")
+    let bad_feat = lr_concat([ack.clone(), lr_feature_ack(other.view_of()), done.clone()])
+    let bad = lr_expect_error(bad_feat.view_of(), fang.core.Limits {}, expect)
+    assert bad.kind == LoginReplyErrorKind.FedAuthNonceMismatch
+
+    // Missing FEATUREEXTACK when required fails closed.
+    let missing = lr_concat([ack.clone(), done.clone()])
+    let miss = lr_expect_error(missing.view_of(), fang.core.Limits {}, expect)
+    assert miss.kind == LoginReplyErrorKind.MissingFeatureExtAck
+
+    // Routing after LOGINACK returns a structured target.
+    let route_env = lr_env_routing("route.example", 1434u16)
+    let route_stream = lr_concat([ack.clone(), feat.clone(), route_env.clone(), done.clone()])
+    let route_reply = login_reply_decode(route_stream.view_of(), fang.core.Limits {}, expect)?
+    let route = match route_reply.outcome {
+        .Routing(r) => r,
+        _ => fail LoginReplyError { kind: .MultipleRouting, at: 0 },
+    }
+    assert route.server == "route.example"
+    assert route.port == 1434u16
+    assert route.protocol == 0u8
+    assert route.database is .None
+    assert !route.enhanced
+
+    // Duplicate routing fails.
+    let route_stream2 = lr_concat([ack.clone(), feat.clone(), route_env.clone(), route_env.clone(), done.clone()])
+    let dup = lr_expect_error(route_stream2.view_of(), fang.core.Limits {}, expect)
+    assert dup.kind == LoginReplyErrorKind.MultipleRouting
+
+    // Unsupported TDS version in LOGINACK fails.
+    let old_ack = lr_loginack(0x7300_0003u32, "Microsoft SQL Server", 12u8, 0u8, 2000u16)
+    let old_stream = lr_concat([old_ack, done.clone()])
+    let old = lr_expect_error(old_stream.view_of(), fang.core.Limits {}, LoginReplyExpectations {})
+    assert old.kind == LoginReplyErrorKind.UnsupportedTdsVersion { version: 0x7300_0003u32 }
+
+    // INFO before error is preserved on failure; malformed tokens fail closed.
+    let info = lr_message(TOKEN_INFO, 5701u32, 1u8, 0u8, "note", "SQLSRV", "", 1u32)
+    let err_tok = lr_message(TOKEN_ERROR, 1234u32, 1u8, 16u8, "bad", "SQLSRV", "", 1u32)
+    let failure = lr_concat([info, err_tok, done.clone()])
+    let fr = login_reply_decode(failure.view_of(), fang.core.Limits {}, LoginReplyExpectations {})?
+    assert fr.outcome is .Failed
+    assert fr.info.len() == 1u64
+    assert fr.errors.len() == 1u64
+    assert fr.errors[0].message == "bad"
+
+    let unsupported = lr_concat([lr_one(0x99u8), done.clone()])
+    let ue = lr_expect_error(unsupported.view_of(), fang.core.Limits {}, LoginReplyExpectations {})
+    assert ue.kind == LoginReplyErrorKind.UnsupportedToken { token: 0x99u8 }
+
+    let after_done = lr_concat([ack.clone(), done.clone(), lr_one(0xFFu8)])
+    let ad = lr_expect_error(after_done.view_of(), fang.core.Limits {}, LoginReplyExpectations {})
+    assert ad.kind is .TokenAfterDone { .. }
+
+    let empty: [u8] = []
+    let ee = lr_expect_error(empty, fang.core.Limits {}, LoginReplyExpectations {})
+    assert ee.kind is .Empty
+
+    let too_big = lr_concat([ack.clone(), done.clone()])
+    let le = lr_expect_error(
+        too_big.view_of(),
+        fang.core.Limits { max_response_bytes: 4u64 },
+        LoginReplyExpectations {},
+    )
+    assert le.kind == LoginReplyErrorKind.InputTooLarge { bytes: too_big.len(), limit: 4u64 }
+}

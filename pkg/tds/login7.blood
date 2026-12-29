@@ -1,0 +1,507 @@
+/// Pure LOGIN7 payload encoder for Fabric Entra token authentication.
+///
+/// Implements the LOGIN7 stream from `[MS-TDS]` 2.2.6.4 and the FEDAUTH
+/// `SecurityToken` feature extension, using the TDS 8.0 strict-TLS LOGIN7
+/// version emitted by Microsoft.Data.SqlClient. The caller owns transport,
+/// TLS, packet framing and the post-login FEATUREEXTACK/token exchange.
+/// In particular, this module never opens a connection, performs TLS, acquires
+/// tokens, reads credentials, or emits tokens in diagnostics.
+///
+/// References:
+/// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/773a62b6-ee89-4c02-9e5e-344882630aac
+/// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/827d9632-2957-4d54-b9ea-384530ae79d0
+/// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/6809de85-1665-44ad-a459-6f6621e02257
+namespace fang.tds
+
+/// Fixed LOGIN7 header length in bytes (MS-TDS 2.2.6.4 / section 4.2 sample).
+pub const LOGIN7_FIXED_LEN: u64 = 94
+
+/// Maximum LOGIN7 stream length: 128K - 1 bytes.
+pub const LOGIN7_MAX_LEN: u64 = 131_071
+
+/// LOGIN7 TDSVersion for TDS 8.0 strict TLS. In TDS 8.0 the version is
+/// identified by TLS ALPN (`tds/8.0`); Microsoft.Data.SqlClient still writes
+/// this value for `Encrypt=Strict` and the server ignores it.
+pub const LOGIN7_TDS_VERSION_8_0: u32 = 0x0800_0000
+
+/// LOGIN7 TDSVersion for TDS 7.4 (SQL Server 2012+ and SQL authentication).
+pub const LOGIN7_TDS_VERSION_7_4: u32 = 0x7400_0004
+
+/// Maximum UTF-16 code units for host, user, password, app, server, interface,
+/// language and database name fields (MS-TDS Login Data Validation Rules).
+pub const LOGIN7_MAX_NAME_CHARS: u64 = 128
+
+/// FeatureExt identifiers used by this encoder (MS-TDS LOGIN7).
+pub const LOGIN7_FEATURE_FEDAUTH: u8 = 0x02
+pub const LOGIN7_FEATURE_TERMINATOR: u8 = 0xFF
+
+/// FEDAUTH bFedAuthLibrary value for a pre-acquired Security Token.
+pub const LOGIN7_FEDAUTH_LIBRARY_SECURITY_TOKEN: u8 = 0x01
+
+/// The Extension field points to a DWORD holding the FeatureExt byte offset.
+pub const LOGIN7_EXTENSION_POINTER_LEN: u64 = 4
+
+/// ClientID length in bytes (the legacy NIC/MAC field; zero-filled by default).
+pub const LOGIN7_CLIENT_ID_LEN: u64 = 6
+
+// Fixed-position byte offsets within the LOGIN7 stream. Exposed so callers
+// and tests can inspect encoded headers without duplicating layout constants.
+pub const LOGIN7_OFF_LENGTH: u64 = 0
+pub const LOGIN7_OFF_TDS_VERSION: u64 = 4
+pub const LOGIN7_OFF_PACKET_SIZE: u64 = 8
+pub const LOGIN7_OFF_CLIENT_PROG_VER: u64 = 12
+pub const LOGIN7_OFF_CLIENT_PID: u64 = 16
+pub const LOGIN7_OFF_CONNECTION_ID: u64 = 20
+pub const LOGIN7_OFF_OPTION_FLAGS1: u64 = 24
+pub const LOGIN7_OFF_OPTION_FLAGS2: u64 = 25
+pub const LOGIN7_OFF_TYPE_FLAGS: u64 = 26
+pub const LOGIN7_OFF_OPTION_FLAGS3: u64 = 27
+pub const LOGIN7_OFF_CLIENT_TIME_ZONE: u64 = 28
+pub const LOGIN7_OFF_CLIENT_LCID: u64 = 32
+pub const LOGIN7_OFF_HOSTNAME: u64 = 36
+pub const LOGIN7_OFF_USERNAME: u64 = 40
+pub const LOGIN7_OFF_PASSWORD: u64 = 44
+pub const LOGIN7_OFF_APPNAME: u64 = 48
+pub const LOGIN7_OFF_SERVERNAME: u64 = 52
+pub const LOGIN7_OFF_EXTENSION: u64 = 56
+pub const LOGIN7_OFF_CLIENT_INTERFACE: u64 = 60
+pub const LOGIN7_OFF_LANGUAGE: u64 = 64
+pub const LOGIN7_OFF_DATABASE: u64 = 68
+pub const LOGIN7_OFF_CLIENT_ID: u64 = 72
+pub const LOGIN7_OFF_SSPI: u64 = 78
+pub const LOGIN7_OFF_ATTACH_DB: u64 = 82
+pub const LOGIN7_OFF_CHANGE_PASSWORD: u64 = 86
+pub const LOGIN7_OFF_SSPI_LONG: u64 = 90
+
+/// Non-secret LOGIN7 fields needed to build a Fabric strict-TLS login record.
+/// Defaults are deterministic synthetic values; the caller supplies deployment
+/// names and client metadata as appropriate.
+@derive(Eq, Show)
+pub struct Login7Options {
+    pub packet_size: u32 = 4_096
+    pub client_prog_ver: u32 = 0x0600_0000
+    pub client_pid: u32 = 0
+    pub client_time_zone: u32 = 0
+    pub client_lcid: u32 = 0
+    pub host_name: str = ""
+    pub app_name: str = "fang"
+    pub server_name: str = ""
+    pub client_interface_name: str = "fang"
+    pub language: str = ""
+    pub database: str = ""
+    pub client_id: [u8; 6] = [0u8; 6]
+    pub read_only_intent: bool = false
+}
+
+/// Fields needed to build a TDS 7.4 SQL Server authentication LOGIN7 record.
+/// Defaults are deterministic synthetic values; the neutral client name is
+/// `"fang"`.
+@derive(Eq, Show)
+pub struct SqlLogin7Options {
+    pub packet_size: u32 = 4_096
+    pub client_prog_ver: u32 = 0x0600_0000
+    pub client_pid: u32 = 0
+    pub client_time_zone: u32 = 0
+    pub client_lcid: u32 = 0
+    pub host_name: str = ""
+    pub username: str = ""
+    pub password: str = ""
+    pub app_name: str = "fang"
+    pub server_name: str = ""
+    pub client_interface_name: str = "fang"
+    pub language: str = ""
+    pub database: str = ""
+    pub client_id: [u8; 6] = [0u8; 6]
+    pub read_only_intent: bool = false
+}
+
+/// Field whose UTF-16 length failed validation.
+@derive(Copy, Eq, Show)
+pub enum Login7Field {
+    HostName
+    UserName
+    Password
+    AppName
+    ServerName
+    ClientInterfaceName
+    Language
+    Database
+}
+
+/// Explicit fail-closed LOGIN7 encoder errors. Variants never carry token
+/// bytes, so encoding errors are safe to log.
+@derive(Copy, Eq, Show)
+pub enum Login7ErrorKind {
+    NotStrictTls
+    InvalidNonceLength { length: u64 }
+    EmptyAccessToken
+    InvalidPacketSize { size: u32 }
+    FieldTooLong { field: Login7Field, chars: u64, limit: u64 }
+    TooLarge { bytes: u64, limit: u64 }
+    OffsetOverflow { offset: u64 }
+    InvalidPasswordEncoding
+}
+
+/// An encoder error. `at` is the byte offset in the LOGIN7 header of the
+/// offending field (or 0 for whole-record, policy, nonce and token errors).
+@derive(Copy, Eq, Show)
+pub struct Login7Error {
+    pub kind: Login7ErrorKind,
+    pub at: u64,
+}
+
+struct Login7String {
+    chars: u64
+    bytes: Vec<u8>
+}
+
+priv fn login7_string(
+    text: str,
+    field: Login7Field,
+    at: u64,
+) -> Login7String fails { Login7Error } {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let chars = units.len()
+    if chars > LOGIN7_MAX_NAME_CHARS {
+        fail Login7Error {
+            kind: .FieldTooLong { field, chars, limit: LOGIN7_MAX_NAME_CHARS },
+            at,
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(chars * 2u64)
+    for unit in units { out.push_u16_le(unit) }
+    Login7String { chars, bytes: out.into_vec() }
+}
+
+priv fn login7_u16(value: u64, at: u64) -> u16 fails { Login7Error } {
+    if value > 65_535u64 {
+        fail Login7Error { kind: .OffsetOverflow { offset: value }, at }
+    }
+    value.to_u16()
+}
+
+priv fn login7_put_pair(
+    mut out: std.bytes.Bytes,
+    offset: u64,
+    chars: u64,
+    at: u64,
+) fails { Login7Error } {
+    out.push_u16_le(login7_u16(offset, at)?)
+    out.push_u16_le(login7_u16(chars, at)?)
+}
+
+priv fn login7_protection_name(protection: ChannelProtection) -> str {
+    match protection {
+        .TlsBeforeTds => "TlsBeforeTds"
+        .FullSessionTls => "FullSessionTls"
+        .LoginOnlyTls => "LoginOnlyTls"
+        .NoTls => "NoTls"
+    }
+}
+
+priv fn obfuscate_byte(b: u8) -> u8 {
+    let v = (b.to_u16() << 4u16) | (b.to_u16() >> 4u16)
+    (v ^ 0xA5u16).to_u8()
+}
+
+/// Encode a password as obfuscated UTF-16LE bytes per MS-TDS 2.2.6.4:
+/// swap the high and low nibbles of every byte, then XOR with 0xA5.
+pub fn obfuscate_password(password: str) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(password)
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for unit in units {
+        let lo = (unit & 0x00FFu16).to_u8()
+        let hi = (unit >> 8u16).to_u8()
+        out.push_byte(obfuscate_byte(lo))
+        out.push_byte(obfuscate_byte(hi))
+    }
+    out.into_vec()
+}
+
+/// Reverse [[obfuscate_password]] and decode the UTF-16LE password. Used by
+/// pure protocol tests and diagnostics without retaining the plaintext.
+pub fn deobfuscate_password(bytes: [u8]) -> str fails { Login7Error } {
+    if bytes.len() % 2u64 != 0u64 {
+        fail Login7Error { kind: .InvalidPasswordEncoding, at: 0 }
+    }
+    let units: Vec<u16> = Vec.with_capacity<u16>(bytes.len() / 2u64)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let lo = deobfuscate_byte(bytes[i])
+        let hi = deobfuscate_byte(bytes[i + 1u64])
+        units.push(lo.to_u16() + hi.to_u16() * 256u16)
+        i += 2u64
+    }
+    try {
+        std.utf16.utf16_to_utf8_strict(units)?
+    } catch {
+        std.Malformed { .. } => fail Login7Error { kind: .InvalidPasswordEncoding, at: 0 },
+    }
+}
+
+priv fn deobfuscate_byte(b: u8) -> u8 {
+    let v = b.to_u16() ^ 0xA5u16
+    let swapped = (v << 4u16) | (v >> 4u16)
+    (swapped & 0x00FFu16).to_u8()
+}
+
+/// Encode a TDS 7.4 SQL Server authentication LOGIN7 payload.
+///
+/// Emits `TDSVersion = 0x74000004`, UTF-16LE username/password (password with
+/// the MS-TDS nibble-swap/XOR-0xA5 obfuscation), database, app name, server
+/// name, client interface name, language, packet size, and `fIntSecurity = 0`
+/// (`OptionFlags2 = 0x03`, no FeatureExt). Errors never include credentials or
+/// any field text.
+pub fn encode_sql_login7(options: SqlLogin7Options) -> Vec<u8> fails { Login7Error } {
+    if options.packet_size.to_u64() < MIN_PACKET_SIZE
+        || options.packet_size.to_u64() > MAX_PACKET_SIZE
+    {
+        fail Login7Error {
+            kind: .InvalidPacketSize { size: options.packet_size },
+            at: LOGIN7_OFF_PACKET_SIZE,
+        }
+    }
+
+    let host = login7_string(options.host_name, .HostName, LOGIN7_OFF_HOSTNAME)?
+    let username = login7_string(options.username, .UserName, LOGIN7_OFF_USERNAME)?
+    let password_plain = login7_string(options.password, .Password, LOGIN7_OFF_PASSWORD)?
+    let password_bytes = obfuscate_password(options.password)
+    if password_bytes.len() != password_plain.bytes.len() {
+        fail Login7Error { kind: .InvalidPasswordEncoding, at: LOGIN7_OFF_PASSWORD }
+    }
+    let app = login7_string(options.app_name, .AppName, LOGIN7_OFF_APPNAME)?
+    let server = login7_string(options.server_name, .ServerName, LOGIN7_OFF_SERVERNAME)?
+    let ctl = login7_string(
+        options.client_interface_name,
+        .ClientInterfaceName,
+        LOGIN7_OFF_CLIENT_INTERFACE,
+    )?
+    let language = login7_string(options.language, .Language, LOGIN7_OFF_LANGUAGE)?
+    let database = login7_string(options.database, .Database, LOGIN7_OFF_DATABASE)?
+
+    let host_off = LOGIN7_FIXED_LEN
+    let username_off = host_off + host.bytes.len()
+    let password_off = username_off + username.bytes.len()
+    let app_off = password_off + password_bytes.len()
+    let server_off = app_off + app.bytes.len()
+    let ctl_off = server_off + server.bytes.len()
+    let language_off = ctl_off + ctl.bytes.len()
+    let database_off = language_off + language.bytes.len()
+    let total = database_off + database.bytes.len()
+    if total > LOGIN7_MAX_LEN {
+        fail Login7Error { kind: .TooLarge { bytes: total, limit: LOGIN7_MAX_LEN }, at: 0 }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(LOGIN7_TDS_VERSION_7_4)
+    out.push_u32_le(options.packet_size)
+    out.push_u32_le(options.client_prog_ver)
+    out.push_u32_le(options.client_pid)
+    out.push_u32_le(0u32) // ConnectionID
+    // fUseDB | fInitDbFatal | fSetLang = 0xE0.
+    out.push_byte(0xE0u8)
+    // fLanguage | fODBC = 0x03; fIntSecurity (0x80) is clear.
+    out.push_byte(0x03u8)
+    out.push_byte(if options.read_only_intent { 0x20u8 } else { 0x00u8 })
+    out.push_byte(0x00u8) // OptionFlags3, fExtension clear for SQL auth
+    out.push_u32_le(options.client_time_zone)
+    out.push_u32_le(options.client_lcid)
+
+    login7_put_pair(mut out, host_off, host.chars, LOGIN7_OFF_HOSTNAME)?
+    login7_put_pair(mut out, username_off, username.chars, LOGIN7_OFF_USERNAME)?
+    login7_put_pair(mut out, password_off, password_plain.chars, LOGIN7_OFF_PASSWORD)?
+    login7_put_pair(mut out, app_off, app.chars, LOGIN7_OFF_APPNAME)?
+    login7_put_pair(mut out, server_off, server.chars, LOGIN7_OFF_SERVERNAME)?
+    login7_put_pair(mut out, 0u64, 0u64, LOGIN7_OFF_EXTENSION)?
+    login7_put_pair(mut out, ctl_off, ctl.chars, LOGIN7_OFF_CLIENT_INTERFACE)?
+    login7_put_pair(mut out, language_off, language.chars, LOGIN7_OFF_LANGUAGE)?
+    login7_put_pair(mut out, database_off, database.chars, LOGIN7_OFF_DATABASE)?
+
+    for i in 0..LOGIN7_CLIENT_ID_LEN {
+        out.push_byte(options.client_id[i])
+    }
+    login7_put_pair(mut out, 0u64, 0u64, LOGIN7_OFF_SSPI)?
+    login7_put_pair(mut out, 0u64, 0u64, LOGIN7_OFF_ATTACH_DB)?
+    login7_put_pair(mut out, 0u64, 0u64, LOGIN7_OFF_CHANGE_PASSWORD)?
+    out.push_u32_le(0u32) // cbSSPILong
+
+    out.push_bytes(host.bytes.view_of())
+    out.push_bytes(username.bytes.view_of())
+    out.push_bytes(password_bytes.view_of())
+    out.push_bytes(app.bytes.view_of())
+    out.push_bytes(server.bytes.view_of())
+    out.push_bytes(ctl.bytes.view_of())
+    out.push_bytes(language.bytes.view_of())
+    out.push_bytes(database.bytes.view_of())
+    out.into_vec()
+}
+
+/// Encode a Fabric/Entra LOGIN7 payload for a pre-acquired access token.
+///
+/// The encoder:
+/// - accepts only a validated `FabricSession` whose protection is TDS 8.0
+///   `TlsBeforeTds` (TLS established before PRELOGIN);
+/// - emits `TDSVersion = 0x08000000`, no username/password bytes, the
+///   Microsoft.Data.SqlClient canonical LOGIN7 flags, and `fExtension`;
+/// - encodes `access_token` as UTF-16LE bytes inside the FEDAUTH
+///   `SecurityToken` feature (`bFedAuthLibrary = 0x01`), with a DWORD byte
+///   length prefix and `fFedAuthEcho` from `session.fed_auth_echo`;
+/// - appends the 32-byte server nonce from `session.server_nonce` when
+///   PRELOGIN supplied one, and omits it otherwise;
+/// - returns only the LOGIN7 packet payload. Wrap it as packet type 0x10
+///   (Login7) through the packet/message layer.
+///
+/// Errors are fail-closed and never include the token or nonce bytes. The
+/// token must be non-empty, all named fields are bounded to 128 UTF-16 code
+/// units, packet size must be 512..=32767, and the total record must be at
+/// most 128K-1 bytes.
+pub fn encode_fabric_login7(
+    session: FabricSession,
+    access_token: str,
+    options: Login7Options,
+) -> Vec<u8> fails { Login7Error } {
+    match session.protection {
+        .TlsBeforeTds => ()
+        .FullSessionTls | .LoginOnlyTls | .NoTls => {
+            fail Login7Error { kind: .NotStrictTls, at: 0 }
+        }
+    }
+
+    let server_nonce_len: u64 = 0
+    if session.server_nonce is .Some(nonce) {
+        if nonce.len() != PRELOGIN_NONCE_LEN {
+            fail Login7Error {
+                kind: .InvalidNonceLength { length: nonce.len() },
+                at: 0,
+            }
+        }
+        server_nonce_len = nonce.len()
+    }
+
+    if options.packet_size.to_u64() < MIN_PACKET_SIZE
+        || options.packet_size.to_u64() > MAX_PACKET_SIZE
+    {
+        fail Login7Error {
+            kind: .InvalidPacketSize { size: options.packet_size },
+            at: LOGIN7_OFF_PACKET_SIZE,
+        }
+    }
+
+    let token_units: Vec<u16> = std.utf16.utf8_to_utf16(access_token)
+    if token_units.len() == 0 {
+        fail Login7Error { kind: .EmptyAccessToken, at: 0 }
+    }
+    let token_bytes_len = token_units.len() * 2u64
+    let token_bytes = std.bytes.Bytes.with_capacity(token_bytes_len)
+    for unit in token_units { token_bytes.push_u16_le(unit) }
+
+    let host = login7_string(options.host_name, .HostName, LOGIN7_OFF_HOSTNAME)?
+    let app = login7_string(options.app_name, .AppName, LOGIN7_OFF_APPNAME)?
+    let server = login7_string(options.server_name, .ServerName, LOGIN7_OFF_SERVERNAME)?
+    let ctl = login7_string(
+        options.client_interface_name,
+        .ClientInterfaceName,
+        LOGIN7_OFF_CLIENT_INTERFACE,
+    )?
+    let language = login7_string(options.language, .Language, LOGIN7_OFF_LANGUAGE)?
+    let database = login7_string(options.database, .Database, LOGIN7_OFF_DATABASE)?
+
+    let host_off = LOGIN7_FIXED_LEN
+    let app_off = host_off + host.bytes.len()
+    let server_off = app_off + app.bytes.len()
+    let extension_off = server_off + server.bytes.len()
+    let ctl_off = extension_off + LOGIN7_EXTENSION_POINTER_LEN
+    let language_off = ctl_off + ctl.bytes.len()
+    let database_off = language_off + language.bytes.len()
+    let feature_off = database_off + database.bytes.len()
+
+    // SecurityToken FeatureData: Options (1) + L_VARBYTE (4 + token) + [Nonce].
+    let feature_data_len = 1u64 + 4u64 + token_bytes_len + server_nonce_len
+    let feature_ext_len = 1u64 + 4u64 + feature_data_len + 1u64
+    let total = feature_off + feature_ext_len
+    if total > LOGIN7_MAX_LEN {
+        fail Login7Error {
+            kind: .TooLarge { bytes: total, limit: LOGIN7_MAX_LEN },
+            at: 0,
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(LOGIN7_TDS_VERSION_8_0)
+    out.push_u32_le(options.packet_size)
+    out.push_u32_le(options.client_prog_ver)
+    out.push_u32_le(options.client_pid)
+    out.push_u32_le(0u32) // ConnectionID is unused.
+
+    // Canonical Microsoft.Data.SqlClient flags: USE_DB_ON, INIT_DB_FATAL,
+    // SET_LANG_ON, INIT_LANG_FATAL, ODBC_ON; TypeFlags read-only intent only;
+    // OptionFlags3 fExtension. FEDAUTH requires fIntSecurity = 0.
+    out.push_byte(0xE0u8)
+    out.push_byte(0x03u8)
+    out.push_byte(if options.read_only_intent { 0x20u8 } else { 0x00u8 })
+    out.push_byte(0x10u8)
+    out.push_u32_le(options.client_time_zone)
+    out.push_u32_le(options.client_lcid)
+
+    // OffsetLength pairs. FedAuth has no username or password data, matching
+    // Microsoft.Data.SqlClient's zero offset/length for both fields.
+    login7_put_pair(mut out, host_off, host.chars, LOGIN7_OFF_HOSTNAME)?
+    login7_put_pair(mut out, 0u64, 0u64, LOGIN7_OFF_USERNAME)?
+    login7_put_pair(mut out, 0u64, 0u64, LOGIN7_OFF_PASSWORD)?
+    login7_put_pair(mut out, app_off, app.chars, LOGIN7_OFF_APPNAME)?
+    login7_put_pair(mut out, server_off, server.chars, LOGIN7_OFF_SERVERNAME)?
+    login7_put_pair(mut out, extension_off, LOGIN7_EXTENSION_POINTER_LEN, LOGIN7_OFF_EXTENSION)?
+    login7_put_pair(mut out, ctl_off, ctl.chars, LOGIN7_OFF_CLIENT_INTERFACE)?
+    login7_put_pair(mut out, language_off, language.chars, LOGIN7_OFF_LANGUAGE)?
+    login7_put_pair(mut out, database_off, database.chars, LOGIN7_OFF_DATABASE)?
+
+    for i in 0..LOGIN7_CLIENT_ID_LEN { out.push_byte(options.client_id[i]) }
+
+    login7_put_pair(mut out, feature_off, 0u64, LOGIN7_OFF_SSPI)?
+    login7_put_pair(mut out, feature_off, 0u64, LOGIN7_OFF_ATTACH_DB)?
+    login7_put_pair(mut out, feature_off, 0u64, LOGIN7_OFF_CHANGE_PASSWORD)?
+    out.push_u32_le(0u32) // cbSSPILong
+
+    out.push_bytes(host.bytes.view_of())
+    out.push_bytes(app.bytes.view_of())
+    out.push_bytes(server.bytes.view_of())
+    out.push_u32_le(feature_off.to_u32()) // ibFeatureExtLong
+    out.push_bytes(ctl.bytes.view_of())
+    out.push_bytes(language.bytes.view_of())
+    out.push_bytes(database.bytes.view_of())
+
+    // FeatureExt: FEDAUTH only, followed by the required terminator.
+    out.push_byte(LOGIN7_FEATURE_FEDAUTH)
+    out.push_u32_le(feature_data_len.to_u32())
+    let fed_options: u8 = (LOGIN7_FEDAUTH_LIBRARY_SECURITY_TOKEN << 1)
+        | (if session.fed_auth_echo { 1u8 } else { 0u8 })
+    out.push_byte(fed_options)
+    out.push_u32_le(token_bytes_len.to_u32())
+    out.push_bytes(token_bytes.view_of())
+    if session.server_nonce is .Some(nonce) { out.push_bytes(nonce.view_of()) }
+    out.push_byte(LOGIN7_FEATURE_TERMINATOR)
+
+    out.into_vec()
+}
+
+/// Redact an access token for diagnostics. Always returns a fixed marker;
+/// never echoes any part of the token.
+pub fn redact_access_token(_access_token: str) -> str {
+    "<redacted>"
+}
+
+/// Produce a safe diagnostic summary for a Fabric LOGIN7 encode request.
+/// The token is always replaced with `<redacted>`; only its UTF-16LE byte
+/// length, non-secret options, echo flag and nonce presence are shown.
+pub fn fabric_login7_redacted_summary(
+    session: FabricSession,
+    access_token: str,
+    options: Login7Options,
+) -> str {
+    let token_bytes = std.utf16.utf8_to_utf16(access_token).len() * 2u64
+    let echo = if session.fed_auth_echo { "true" } else { "false" }
+    let nonce = if session.server_nonce.is_some() { "present" } else { "none" }
+    "FabricLogin7 { protection: ${login7_protection_name(session.protection)}, tds_version: 0x08000000, server: ${options.server_name}, database: ${options.database}, token: ${redact_access_token(access_token)}, token_utf16_bytes: ${token_bytes}, fed_auth_echo: ${echo}, server_nonce: ${nonce} }"
+}

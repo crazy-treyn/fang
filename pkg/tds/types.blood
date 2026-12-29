@@ -1,0 +1,300 @@
+/// Types and limits for the TDS 7.x packet layer (MS-TDS sections 2.2.3 and 4).
+namespace fang.tds
+
+/// A TDS packet header is always 8 bytes.
+pub const HEADER_LEN: u64 = 8
+
+/// Negotiated packet sizes range from 512 to 32,767 bytes (MS-TDS 2.2.3.1.3 and 2.2.7.9).
+pub const MIN_PACKET_SIZE: u64 = 512
+pub const MAX_PACKET_SIZE: u64 = 32_767
+pub const DEFAULT_PACKET_SIZE: u64 = 4_096
+
+/// The package's default retained-message ceiling and packet-count ceiling.
+pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024
+pub const DEFAULT_MAX_PACKETS_PER_MESSAGE: u64 = 65_536
+
+/// TDS 7.x protocol revisions. The packet header is shared; RESETCONNECTION was
+/// introduced in 7.1 and RESETCONNECTIONSKIPTRAN in 7.3 (MS-TDS 2.2.3.1.2).
+@derive(Copy, Eq)
+pub enum Version {
+    Tds70
+    Tds71
+    Tds72
+    Tds73A
+    Tds73B
+    Tds74
+    Tds80
+}
+
+/// Packet header Type values from MS-TDS 2.2.3.1.1. Unused and unknown values
+/// are rejected explicitly, never guessed.
+@derive(Copy, Eq)
+pub enum PacketType {
+    SqlBatch
+    PreTds7Login
+    Rpc
+    TabularResult
+    Attention
+    BulkLoad
+    FederatedAuthToken
+    TransactionManager
+    Login7
+    Sspi
+    PreLogin
+}
+
+/// The wire code for `t`, or `None` for an unused/unknown Type byte.
+pub fn PacketType.from_code(code: u8) -> Option<PacketType> {
+    match code {
+        1 => .Some(.SqlBatch)
+        2 => .Some(.PreTds7Login)
+        3 => .Some(.Rpc)
+        4 => .Some(.TabularResult)
+        6 => .Some(.Attention)
+        7 => .Some(.BulkLoad)
+        8 => .Some(.FederatedAuthToken)
+        14 => .Some(.TransactionManager)
+        16 => .Some(.Login7)
+        17 => .Some(.Sspi)
+        18 => .Some(.PreLogin)
+        _ => .None
+    }
+}
+
+/// The wire code for `t`.
+pub fn PacketType.code(t: PacketType) -> u8 {
+    match t {
+        .SqlBatch => 1
+        .PreTds7Login => 2
+        .Rpc => 3
+        .TabularResult => 4
+        .Attention => 6
+        .BulkLoad => 7
+        .FederatedAuthToken => 8
+        .TransactionManager => 14
+        .Login7 => 16
+        .Sspi => 17
+        .PreLogin => 18
+    }
+}
+
+/// A short human name for diagnostics.
+pub fn PacketType.name(t: PacketType) -> str {
+    match t {
+        .SqlBatch => "SQL batch"
+        .PreTds7Login => "pre-TDS7 login"
+        .Rpc => "RPC"
+        .TabularResult => "tabular result"
+        .Attention => "attention"
+        .BulkLoad => "bulk load"
+        .FederatedAuthToken => "federated authentication token"
+        .TransactionManager => "transaction manager request"
+        .Login7 => "TDS7 login"
+        .Sspi => "SSPI"
+        .PreLogin => "pre-login"
+    }
+}
+
+/// Decoded Status bits from MS-TDS 2.2.3.1.2. Undefined bits are ignored on
+/// decode and are always emitted as zero.
+@derive(Copy, Eq)
+pub struct Status {
+    pub eom: bool = false
+    pub ignore_event: bool = false
+    pub reset_connection: bool = false
+    pub reset_skip_tran: bool = false
+}
+
+/// Decode known Status bits; all other bits are ignored as required by 2.2.3.1.2.
+pub fn Status.from_byte(raw: u8) -> Status {
+    Status {
+        eom: (raw & 0x01) != 0,
+        ignore_event: (raw & 0x02) != 0,
+        reset_connection: (raw & 0x08) != 0,
+        reset_skip_tran: (raw & 0x10) != 0,
+    }
+}
+
+/// Encode the known Status bits.
+pub fn Status.to_byte(s: Status) -> u8 {
+    let raw: u8 = 0
+    if s.eom { raw |= 0x01 }
+    if s.ignore_event { raw |= 0x02 }
+    if s.reset_connection { raw |= 0x08 }
+    if s.reset_skip_tran { raw |= 0x10 }
+    raw
+}
+
+/// One decoded 8-byte TDS packet header. `length` includes the 8-byte header.
+@derive(Copy, Eq)
+pub struct Header {
+    pub kind: PacketType
+    pub status: Status
+    pub length: u64
+    pub spid: u16
+    pub packet_id: u8
+    pub window: u8
+}
+
+/// One complete packet with its payload copied out.
+pub struct Packet {
+    pub header: Header
+    pub payload: Vec<u8>
+}
+
+/// One complete EOM-delimited message and how many packets carried it.
+pub struct Message {
+    /// Reset flags come from the first packet. Never execute an ignored event.
+    pub status: Status
+    pub kind: PacketType
+    pub payload: Vec<u8>
+    pub packets: u64
+}
+
+/// Header fields for a single packet encoded by `encode_packet`.
+@derive(Copy, Eq)
+pub struct PacketOptions {
+    pub status: Status = Status {}
+    pub spid: u16 = 0
+    pub packet_id: u8 = 1
+    pub window: u8 = 0
+}
+
+/// Message-level options for `encode_message`. Reset and ignore flags are
+/// placed only where MS-TDS 2.2.3.1.2 allows them.
+@derive(Copy, Eq)
+pub struct MessageOptions {
+    pub packet_id: u8 = 1
+    pub spid: u16 = 0
+    pub ignore_event: bool = false
+    pub reset_connection: bool = false
+    pub reset_skip_tran: bool = false
+}
+
+/// Configured bounds and protocol revision. `packet_size` is the negotiated
+/// packet size and must stay in 512..=32,767. `max_message_bytes` caps retained
+/// message payload across fragments; `max_packets_per_message` caps empty and
+/// tiny fragments too.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub version: Version = .Tds74
+    pub packet_size: u64 = DEFAULT_PACKET_SIZE
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
+    pub max_packets_per_message: u64 = DEFAULT_MAX_PACKETS_PER_MESSAGE
+}
+
+/// Why an operation was refused. `Error.at` is the zero-based byte offset in
+/// the fed stream where a streaming error was detected, or 0 otherwise.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    BadPacketSize { size: u64 }
+    BadMessageLimit { limit: u64 }
+    BadPacketLimit { limit: u64 }
+    UnknownPacketType { code: u8 }
+    IgnoreEventWithoutEom { raw: u8 }
+    ResetFlagsConflict { raw: u8 }
+    ResetConnectionUnsupported { raw: u8 }
+    ResetSkipTranUnsupported { raw: u8 }
+    ResetWrongPacketType { kind: PacketType, raw: u8 }
+    PacketTooShort { length: u64 }
+    PacketTooLong { length: u64, limit: u64 }
+    NonFinalPacketNotFull { length: u64, packet_size: u64 }
+    TruncatedHeader { got: u64 }
+    TruncatedPacket { declared: u64, got: u64 }
+    TrailingBytes { expected: u64, got: u64 }
+    FragmentTypeChanged { expected: PacketType, got: PacketType }
+    PayloadTooLarge { bytes: u64, limit: u64 }
+    MessageTooLarge { used: u64, packet: u64, limit: u64 }
+    TooManyPackets { packets: u64, limit: u64 }
+    IncompleteMessage { packets: u64, bytes: u64 }
+    Poisoned
+}
+
+/// An explicit framing error. `at` is zero for configuration and standalone
+/// operations; streaming operations report the packet's stream offset.
+@derive(Copy, Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    pub at: u64
+}
+
+/// Derive framing bounds from caller-configurable core limits.
+pub fn Limits.from_core(core_limits: fang.core.Limits) -> Limits {
+    Limits {
+        version: .Tds74,
+        packet_size: DEFAULT_PACKET_SIZE,
+        max_message_bytes: core_limits.max_response_bytes,
+        max_packets_per_message: DEFAULT_MAX_PACKETS_PER_MESSAGE,
+    }
+}
+
+/// Validate the configured packet and message bounds.
+pub fn Limits.check(l: Limits) fails { Error } {
+    if l.packet_size < MIN_PACKET_SIZE || l.packet_size > MAX_PACKET_SIZE {
+        fail Error { kind: .BadPacketSize { size: l.packet_size }, at: 0 }
+    }
+    if l.max_message_bytes == 0 {
+        fail Error { kind: .BadMessageLimit { limit: l.max_message_bytes }, at: 0 }
+    }
+    if l.max_packets_per_message == 0 {
+        fail Error { kind: .BadPacketLimit { limit: l.max_packets_per_message }, at: 0 }
+    }
+}
+
+priv fn supports_reset_connection(v: Version) -> bool {
+    match v {
+        .Tds70 => false
+        _ => true
+    }
+}
+
+priv fn supports_reset_skip_tran(v: Version) -> bool {
+    match v {
+        .Tds73A | .Tds73B | .Tds74 | .Tds80 => true
+        _ => false
+    }
+}
+
+priv fn requires_full_nonfinal(v: Version) -> bool {
+    match v {
+        .Tds70 | .Tds71 | .Tds72 => false
+        .Tds73A | .Tds73B | .Tds74 | .Tds80 => true
+    }
+}
+
+priv fn reset_allowed_kind(k: PacketType) -> bool {
+    match k {
+        .SqlBatch | .Rpc | .TransactionManager => true
+        _ => false
+    }
+}
+
+/// Status rules from MS-TDS 2.2.3.1.2. On a later fragment the reset bits are
+/// ignored instead of rejected (the spec says receivers SHOULD ignore them);
+/// their mutual-exclusion rule still applies.
+priv fn check_status(status: Status, kind: PacketType, first: bool, limits: Limits) fails { Error } {
+    let raw = Status.to_byte(status)
+    if status.ignore_event && !status.eom {
+        fail Error { kind: .IgnoreEventWithoutEom { raw }, at: 0 }
+    }
+    if status.reset_connection && status.reset_skip_tran {
+        fail Error { kind: .ResetFlagsConflict { raw }, at: 0 }
+    }
+    if !first { return }
+    if status.reset_connection {
+        if !supports_reset_connection(limits.version) {
+            fail Error { kind: .ResetConnectionUnsupported { raw }, at: 0 }
+        }
+        if !reset_allowed_kind(kind) {
+            fail Error { kind: .ResetWrongPacketType { kind, raw }, at: 0 }
+        }
+    }
+    if status.reset_skip_tran {
+        if !supports_reset_skip_tran(limits.version) {
+            fail Error { kind: .ResetSkipTranUnsupported { raw }, at: 0 }
+        }
+        if !reset_allowed_kind(kind) {
+            fail Error { kind: .ResetWrongPacketType { kind, raw }, at: 0 }
+        }
+    }
+}

@@ -1,0 +1,185 @@
+/// Incremental, bounded TDS 7.x stream decoder.
+namespace fang.tds
+
+/// Decodes arbitrary byte chunks into complete EOM-delimited messages. Partial
+/// headers, partial packets and non-EOM fragments stay buffered; nothing beyond
+/// `Limits.max_message_bytes` and `Limits.max_packets_per_message` is retained.
+/// After an error the decoder is poisoned and refuses further input.
+pub struct Decoder {
+    priv limits: Limits
+    priv header_bytes: std.bytes.Bytes
+    priv header: Option<Header>
+    priv in_packet: bool
+    priv packet_body_got: u64
+    priv packet_start: u64
+    priv message: std.bytes.Bytes
+    priv first_status: Status
+    priv message_kind: Option<PacketType>
+    priv message_packets: u64
+    priv message_bytes: u64
+    priv at: u64
+    priv failed: bool
+}
+
+/// Create a decoder with validated limits.
+pub fn Decoder.new(limits: Limits) -> Decoder fails { Error } {
+    Limits.check(limits)?
+    Decoder {
+        limits,
+        header_bytes: std.bytes.Bytes.with_capacity(HEADER_LEN),
+        header: .None,
+        in_packet: false,
+        packet_body_got: 0,
+        packet_start: 0,
+        message: std.bytes.Bytes.new(),
+        first_status: Status {},
+        message_kind: .None,
+        message_packets: 0,
+        message_bytes: 0,
+        at: 0,
+        failed: false,
+    }
+}
+
+/// Total number of input bytes consumed so far.
+pub fn Decoder.offset(d: Decoder) -> u64 { d.at }
+
+priv fn header_at(src: [u8], limits: Limits, first: bool, at: u64) -> Header fails { Error } {
+    try {
+        decode_header_at(src, limits, first)?
+    } catch {
+        Error { kind, .. } => fail Error { kind, at }
+    }
+}
+
+/// Account for one header before any of its body is retained. This checks
+/// fragment type consistency and both message bounds up front.
+priv fn accept_header(mut d: Decoder, h: Header) fails { Error } {
+    if d.message_kind is .Some(expected) {
+        if expected != h.kind {
+            fail Error { kind: .FragmentTypeChanged { expected, got: h.kind }, at: d.packet_start }
+        }
+    } else {
+        d.first_status = h.status
+        d.message_kind = .Some(h.kind)
+    }
+    if d.message_packets >= d.limits.max_packets_per_message {
+        let attempted = if d.message_packets == std.u64.MAX { std.u64.MAX } else { d.message_packets + 1 }
+        fail Error { kind: .TooManyPackets { packets: attempted, limit: d.limits.max_packets_per_message }, at: d.packet_start }
+    }
+    let payload_len = h.length - HEADER_LEN
+    let room = d.limits.max_message_bytes - d.message_bytes
+    if payload_len > room {
+        fail Error {
+            kind: .MessageTooLarge { used: d.message_bytes, packet: payload_len, limit: d.limits.max_message_bytes },
+            at: d.packet_start,
+        }
+    }
+    d.message_packets += 1
+    d.message_bytes += payload_len
+}
+
+/// Finish the current packet and emit its message when EOM is set.
+priv fn complete_packet(mut d: Decoder, h: Header, mut out: Vec<Message>) fails { Error } {
+    d.in_packet = false
+    d.header = .None
+    d.packet_body_got = 0
+    if h.status.eom {
+        let .Some(kind) = d.message_kind else {
+            fail Error { kind: .Poisoned, at: d.packet_start }
+        }
+        let payload = std.bytes.Bytes.into_vec(std.mem.take(mut d.message))
+        let status = Status {
+            eom: true,
+            ignore_event: h.status.ignore_event,
+            reset_connection: d.first_status.reset_connection,
+            reset_skip_tran: d.first_status.reset_skip_tran,
+        }
+        out.push(Message { kind, status, payload, packets: d.message_packets })
+        d.message_kind = .None
+        d.message_packets = 0
+        d.message_bytes = 0
+    }
+}
+
+/// Feed any slice, of any length including zero, and return messages that
+/// became complete at an EOM packet. Input may end mid-header, mid-packet or
+/// between fragments; `finish` reports those as explicit truncated errors.
+pub fn Decoder.push(mut d: Decoder, data: [u8]) -> Vec<Message> fails { Error } {
+    if d.failed {
+        fail Error { kind: .Poisoned, at: d.at }
+    }
+    // Any early failure through `?` or `fail` leaves the decoder poisoned.
+    d.failed = true
+    let out: Vec<Message> = []
+    let i: u64 = 0
+    while i < data.len() {
+        if !d.in_packet {
+            if d.header_bytes.len() == 0 { d.packet_start = d.at }
+            let need = HEADER_LEN - d.header_bytes.len()
+            let take = std.num.min(need, data.len() - i)
+            d.header_bytes.push_bytes(data[i..i + take])
+            d.at += take
+            i += take
+            if d.header_bytes.len() == HEADER_LEN {
+                let first = d.message_packets == 0
+                let h = {
+                    let src = d.header_bytes.view_of()
+                    header_at(src, d.limits, first, d.packet_start)?
+                }
+                d.header_bytes.clear()
+                accept_header(mut d, h)?
+                d.header = .Some(h)
+                d.in_packet = true
+                d.packet_body_got = 0
+                if h.length == HEADER_LEN {
+                    complete_packet(mut d, h, mut out)?
+                }
+            }
+        } else {
+            let h = match d.header {
+                .Some(h) => h,
+                .None => fail Error { kind: .Poisoned, at: d.at },
+            }
+            let body_len = h.length - HEADER_LEN
+            let remaining = body_len - d.packet_body_got
+            let take = std.num.min(remaining, data.len() - i)
+            if take > 0 {
+                d.message.push_bytes(data[i..i + take])
+                d.packet_body_got += take
+                d.at += take
+                i += take
+            }
+            if d.packet_body_got == body_len {
+                complete_packet(mut d, h, mut out)?
+            }
+        }
+    }
+    d.failed = false
+    out
+}
+
+/// Verify that no partial header, partial packet or EOM-less message remains.
+/// It borrows the decoder, so callers may continue feeding if a message ended
+/// only because the current input chunk ended.
+pub fn finish(d: Decoder) fails { Error } {
+    if d.failed {
+        fail Error { kind: .Poisoned, at: d.at }
+    }
+    if d.header_bytes.len() > 0 {
+        fail Error { kind: .TruncatedHeader { got: d.header_bytes.len() }, at: d.packet_start }
+    }
+    if d.in_packet {
+        let h = match d.header {
+            .Some(h) => h,
+            .None => fail Error { kind: .Poisoned, at: d.packet_start },
+        }
+        fail Error {
+            kind: .TruncatedPacket { declared: h.length, got: HEADER_LEN + d.packet_body_got },
+            at: d.packet_start,
+        }
+    }
+    if d.message_kind is .Some(_) || d.message_packets > 0 || d.message_bytes > 0 {
+        fail Error { kind: .IncompleteMessage { packets: d.message_packets, bytes: d.message_bytes }, at: d.at }
+    }
+}

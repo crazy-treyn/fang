@@ -1,0 +1,233 @@
+/// Pure TDS 7.4/8.0 SQLBatch request encoder and conservative result validator.
+///
+/// Emits the mandatory ALL_HEADERS prefix with an explicit transaction
+/// descriptor (0 for autocommit, or the active descriptor from ENVCHANGE type
+/// 8/9/10) and UTF-16LE SQL text, framed with the negotiated packet size.
+/// Uses caller-configurable `fang.core.Limits` for payload bounds.
+namespace fang.tds
+
+/// Required ALL_HEADERS stream length: TotalLength (4) + Transaction
+/// Descriptor header (18). TotalLength includes itself (MS-TDS 2.2.5.3).
+pub const SQL_BATCH_ALL_HEADERS_LEN: u64 = 22
+
+/// Transaction Descriptor header length including its HeaderLength field.
+pub const SQL_BATCH_TRANSACTION_HEADER_LEN: u64 = 18
+
+/// ALL_HEADERS HeaderType value for the Transaction Descriptor header.
+pub const SQL_BATCH_HEADER_TRANSACTION_DESCRIPTOR: u16 = 0x0002
+
+/// AutoCommit mode has no active transaction.
+pub const SQL_BATCH_AUTOCOMMIT_TRANSACTION_DESCRIPTOR: u64 = 0
+pub const SQL_BATCH_AUTOCOMMIT_OUTSTANDING_REQUESTS: u32 = 1
+
+/// DONE status flag constants (MS-TDS 2.2.7.6).
+pub const SQL_BATCH_DONE_MORE: u16 = 0x0001
+pub const SQL_BATCH_DONE_ERROR: u16 = 0x0002
+pub const SQL_BATCH_DONE_INXACT: u16 = 0x0004
+pub const SQL_BATCH_DONE_COUNT: u16 = 0x0010
+pub const SQL_BATCH_DONE_ATTN: u16 = 0x0020
+pub const SQL_BATCH_DONE_SRVERROR: u16 = 0x0100
+
+/// Explicit text-free SQLBatch errors.
+@derive(Copy, Eq, Show)
+pub enum SqlBatchErrorKind {
+    BadPacketSize { size: u64 }
+    BadMessageLimit { limit: u64 }
+    BadPacketLimit { limit: u64 }
+    InvalidLimits
+    MessageTooLarge { bytes: u64, limit: u64 }
+    TooManyPackets { packets: u64, limit: u64 }
+    FramingRejected
+    ServerErrors { count: u64 }
+    MissingDone
+    TooManyDone { count: u64 }
+    DoneMore { status: u16 }
+    DoneError { status: u16 }
+    DoneAttention { status: u16 }
+    ActiveTransaction { status: u16 }
+    InvalidDoneStatus { status: u16 }
+    QueryResultSetCount { count: u64 }
+    QueryNoColumns
+    QueryRowCountMissing { status: u16 }
+    RowCountMismatch { reported: u64, decoded: u64 }
+    DdlResultSetCount { count: u64 }
+    DdlRowCount { count: u64 }
+}
+
+/// A text-free SQLBatch encoder or validator error.
+@derive(Copy, Eq, Show)
+pub struct SqlBatchError {
+    pub kind: SqlBatchErrorKind,
+    pub at: u64,
+}
+
+priv fn sql_batch_frame_error(e: Error) -> SqlBatchError {
+    let kind = match e.kind {
+        .BadPacketSize { size } => SqlBatchErrorKind.BadPacketSize { size },
+        .BadMessageLimit { limit } => SqlBatchErrorKind.BadMessageLimit { limit },
+        .BadPacketLimit { limit } => SqlBatchErrorKind.BadPacketLimit { limit },
+        .PayloadTooLarge { bytes, limit } => SqlBatchErrorKind.MessageTooLarge { bytes, limit },
+        .TooManyPackets { packets, limit } => SqlBatchErrorKind.TooManyPackets { packets, limit },
+        _ => SqlBatchErrorKind.FramingRejected,
+    }
+    SqlBatchError { kind, at: e.at }
+}
+
+priv fn sql_batch_check_core_limits(limits: fang.core.Limits) fails { SqlBatchError } {
+    if limits.max_response_bytes == 0u64 {
+        fail SqlBatchError { kind: .InvalidLimits, at: 0 }
+    }
+    if limits.max_value_bytes == 0u64 {
+        fail SqlBatchError { kind: .InvalidLimits, at: 0 }
+    }
+    if limits.max_rows == 0u64 || limits.max_columns == 0u64 {
+        fail SqlBatchError { kind: .InvalidLimits, at: 0 }
+    }
+}
+
+priv fn sql_batch_check_limits(frame: Limits) fails { SqlBatchError } {
+    try {
+        Limits.check(frame)?
+    } catch {
+        Error { kind, at } => fail sql_batch_frame_error(Error { kind, at }),
+    }
+}
+
+/// Encode one autocommit SQLBatch request as complete packet bytes (default
+/// packet size 4096, TDS 7.4 framing).
+pub fn sql_batch_encode(query: str, limits: fang.core.Limits) -> Vec<u8> fails { SqlBatchError } {
+    sql_batch_encode_with_frame(query, 0u64, limits, Limits {})?
+}
+
+/// Encode one SQLBatch request using an explicit transaction descriptor.
+/// Pass `0` for autocommit or the active descriptor returned by `ENVCHANGE`
+/// type 8 (BeginTransaction).
+pub fn sql_batch_encode_tx(
+    query: str,
+    txn_descriptor: u64,
+    limits: fang.core.Limits,
+) -> Vec<u8> fails { SqlBatchError } {
+    sql_batch_encode_with_frame(query, txn_descriptor, limits, Limits {})?
+}
+
+/// Encode one SQLBatch request with explicit transaction descriptor and
+/// explicit packet framing limits/version.
+pub fn sql_batch_encode_with_frame(
+    query: str,
+    txn_descriptor: u64,
+    limits: fang.core.Limits,
+    frame: Limits,
+) -> Vec<u8> fails { SqlBatchError } {
+    sql_batch_check_core_limits(limits)?
+    sql_batch_check_limits(frame)?
+
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(query)
+    let query_bytes = units.len() * 2u64
+    let payload_len = SQL_BATCH_ALL_HEADERS_LEN + query_bytes
+    if payload_len > limits.max_response_bytes {
+        fail SqlBatchError {
+            kind: .MessageTooLarge { bytes: payload_len, limit: limits.max_response_bytes },
+            at: 0,
+        }
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    payload.push_u32_le(SQL_BATCH_ALL_HEADERS_LEN.to_u32())
+    payload.push_u32_le(SQL_BATCH_TRANSACTION_HEADER_LEN.to_u32())
+    payload.push_u16_le(SQL_BATCH_HEADER_TRANSACTION_DESCRIPTOR)
+    payload.push_u64_le(txn_descriptor)
+    payload.push_u32_le(SQL_BATCH_AUTOCOMMIT_OUTSTANDING_REQUESTS)
+    for unit in units {
+        payload.push_u16_le(unit)
+    }
+
+    try {
+        encode_message(.SqlBatch, payload.view_of(), MessageOptions {}, frame)?
+    } catch {
+        Error { kind, at } => fail sql_batch_frame_error(Error { kind, at }),
+    }
+}
+
+priv fn sql_batch_validate_status(done: ResultDone) fails { SqlBatchError } {
+    let status = done.raw_status
+    if done.status.more {
+        fail SqlBatchError { kind: .DoneMore { status }, at: 0 }
+    }
+    if done.status.error || done.status.server_error {
+        fail SqlBatchError { kind: .DoneError { status }, at: 0 }
+    }
+    if done.status.attention {
+        fail SqlBatchError { kind: .DoneAttention { status }, at: 0 }
+    }
+    if done.status.in_transaction {
+        fail SqlBatchError { kind: .ActiveTransaction { status }, at: 0 }
+    }
+    if (status & 0xFFEFu16) != 0u16 {
+        fail SqlBatchError { kind: .InvalidDoneStatus { status }, at: 0 }
+    }
+}
+
+/// Expected response to a single SQLBatch.
+@derive(Copy, Eq, Show)
+pub enum SqlResultKind {
+    Query
+    Ddl
+    CreateTableAs
+}
+
+/// Require a clean final DONE, no server ERROR tokens, and result-set / row
+/// count agreement for the expected statement shape. Validation errors never
+/// contain SQL or server response text.
+pub fn sql_batch_validate(batch: ResultBatch, expected: SqlResultKind) fails { SqlBatchError } {
+    if batch.errors.len() > 0u64 {
+        fail SqlBatchError {
+            kind: .ServerErrors { count: batch.errors.len() },
+            at: 0,
+        }
+    }
+    let count = batch.done.len()
+    if count == 0u64 {
+        fail SqlBatchError { kind: .MissingDone, at: 0 }
+    }
+    let last_at = count - 1u64
+    let i: u64 = 0
+    while i < last_at {
+        if !batch.done[i].status.more {
+            fail SqlBatchError { kind: .TooManyDone { count }, at: 0 }
+        }
+        i += 1u64
+    }
+    let done = batch.done[last_at]
+    sql_batch_validate_status(done)?
+
+    if expected == .Query {
+        let set_count = batch.sets.len()
+        if set_count != 1u64 {
+            fail SqlBatchError { kind: .QueryResultSetCount { count: set_count }, at: 0 }
+        }
+        if batch.sets[0].columns.len() == 0u64 {
+            fail SqlBatchError { kind: .QueryNoColumns, at: 0 }
+        }
+        if !done.status.count_valid {
+            fail SqlBatchError {
+                kind: .QueryRowCountMissing { status: done.raw_status },
+                at: 0,
+            }
+        }
+        let decoded = batch.sets[0].rows.len()
+        if done.row_count != decoded {
+            fail SqlBatchError {
+                kind: .RowCountMismatch { reported: done.row_count, decoded },
+                at: 0,
+            }
+        }
+    } else {
+        let set_count = batch.sets.len()
+        if set_count != 0u64 {
+            fail SqlBatchError { kind: .DdlResultSetCount { count: set_count }, at: 0 }
+        }
+        if done.row_count != 0u64 && (expected != .CreateTableAs || !done.status.count_valid) {
+            fail SqlBatchError { kind: .DdlRowCount { count: done.row_count }, at: 0 }
+        }
+    }
+}

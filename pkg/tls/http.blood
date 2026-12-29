@@ -1,0 +1,776 @@
+/// Verified HTTPS/1.1 client helper with bounded responses and explicit
+/// loopback-only plaintext HTTP opt-in for local emulator testing.
+namespace fang.tls
+
+/// HTTP request method supported by [[https_request]].
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    Post
+    Put
+    Delete
+}
+
+/// Wire method token.
+pub fn Method.name(m: Method) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+    }
+}
+
+/// One HTTP header name/value pair.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Bounded HTTPS/HTTP request description.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: Method = .Get
+    pub url: str
+    pub headers: Vec<HttpHeader> = []
+    pub body: Vec<u8> = []
+    pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    pub io_timeout_ms: u64 = DEFAULT_IO_TIMEOUT_MS
+    pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES
+    /// Explicit opt-in for plaintext HTTP ONLY to 127.0.0.1, localhost or ::1.
+    /// Plaintext HTTP to any other host is always refused.
+    pub allow_insecure_loopback_http: bool = false
+}
+
+/// Parsed HTTP response with bounded body bytes.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Eq)
+priv struct ParsedUrl {
+    https: bool,
+    host: str,
+    port: u16,
+    path: str,
+    loopback: bool,
+}
+
+@derive(Copy, Eq)
+priv enum ReadDecision {
+    NeedMore
+    Done
+}
+
+priv fn http_ascii_slice(src: [u8], a: u64, b: u64) -> str {
+    if a > b || b > src.len() {
+        return ""
+    }
+    std.text.from_utf8_slice(src[a..b]) ?? ""
+}
+
+priv fn http_parse_u64_digits(src: [u8], a: u64, b: u64) -> Option<u64> {
+    if a >= b || b > src.len() {
+        return .None
+    }
+    let value: u64 = 0
+    let i = a
+    while i < b {
+        let c = src[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        value = value * 10u64 + digit
+        i += 1u64
+    }
+    .Some(value)
+}
+
+priv fn http_parse_hex_digits(src: [u8], a: u64, b: u64) -> Option<u64> {
+    if a >= b || b > src.len() {
+        return .None
+    }
+    let value: u64 = 0
+    let i = a
+    while i < b {
+        let c = src[i]
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        if value > (std.u64.MAX - digit) / 16u64 {
+            return .None
+        }
+        value = value * 16u64 + digit
+        i += 1u64
+    }
+    .Some(value)
+}
+
+priv fn http_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn http_ieq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if http_lower(ab[i]) != http_lower(bb[i]) { return false }
+    }
+    true
+}
+
+priv fn http_contains_ci(haystack: str, needle: str) -> bool {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0u64 { return true }
+    if n.len() > h.len() { return false }
+    let limit = h.len() - n.len()
+    let start: u64 = 0
+    while start <= limit {
+        let same = for j in 0..n.len() {
+            if http_lower(h[start + j]) != http_lower(n[j]) {
+                break false
+            }
+        } else { true }
+        if same { return true }
+        start += 1u64
+    }
+    false
+}
+
+priv fn http_valid_header_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() == 0u64 || bytes.len() > 256u64 { return false }
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\''
+            || b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_'
+            || b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn http_valid_header_value(value: str) -> bool {
+    for b in std.bytes.of_str(value) {
+        if b == '\r' || b == '\n' || b == 0u8 || b == 127u8 { return false }
+        if b < 32u8 && b != '\t' { return false }
+    }
+    true
+}
+
+priv fn http_reserved_header(name: str) -> bool {
+    http_ieq(name, "host") || http_ieq(name, "content-length") || http_ieq(name, "transfer-encoding")
+        || http_ieq(name, "connection") || http_ieq(name, "accept-encoding")
+}
+
+priv fn http_validate_headers(headers: Vec<HttpHeader>) -> Option<Error> {
+    for h in headers {
+        if !http_valid_header_name(h.name) {
+            return .Some(Error { kind: .Invalid, message: "invalid HTTP header name" })
+        }
+        if !http_valid_header_value(h.value) {
+            return .Some(Error { kind: .Invalid, message: "invalid HTTP header value" })
+        }
+        if http_reserved_header(h.name) {
+            return .Some(Error { kind: .Invalid, message: "reserved HTTP header cannot be overridden" })
+        }
+    }
+    .None
+}
+
+priv fn parse_url(url: str) -> ParsedUrl fails { Error } {
+    let raw = std.bytes.of_str(url)
+    if raw.len() == 0u64 || raw.len() > 8192u64 {
+        fail Error { kind: .Invalid, message: "invalid URL length" }
+    }
+    for b in raw {
+        if b <= 32u8 || b >= 127u8 {
+            fail Error { kind: .Invalid, message: "URL must be printable ASCII without spaces" }
+        }
+    }
+    let https: bool = true
+    let scheme_len: u64 = 0
+    if url.starts_with("https://") {
+        https = true
+        scheme_len = 8u64
+    } else if url.starts_with("http://") {
+        https = false
+        scheme_len = 7u64
+    } else {
+        fail Error { kind: .Invalid, message: "URL must start with https:// or http://" }
+    }
+    if scheme_len >= raw.len() {
+        fail Error { kind: .Invalid, message: "URL is missing a host" }
+    }
+    let auth_start = scheme_len
+    let auth_end = auth_start
+    while auth_end < raw.len() {
+        let b = raw[auth_end]
+        if b == '/' || b == '?' || b == '#' { break }
+        auth_end += 1u64
+    }
+    if auth_end == auth_start {
+        fail Error { kind: .Invalid, message: "URL is missing a host" }
+    }
+    let authority = raw[auth_start..auth_end]
+    for b in authority {
+        if b == '@' {
+            fail Error { kind: .Invalid, message: "URL userinfo is not allowed" }
+        }
+    }
+    let host: str = ""
+    let port: u64 = 0
+    let loopback = false
+    if authority[0] == '[' {
+        let close = authority.len()
+        let found = for i in 0..authority.len() {
+            if authority[i] == ']' {
+                close = i
+                break true
+            }
+        } else { false }
+        if !found {
+            fail Error { kind: .Invalid, message: "invalid IPv6 host in URL" }
+        }
+        host = http_ascii_slice(authority, 1u64, close)
+        if close + 1u64 < authority.len() {
+            if authority[close + 1u64] != ':' {
+                fail Error { kind: .Invalid, message: "invalid authority after IPv6 host" }
+            }
+            let parsed = http_parse_u64_digits(authority, close + 2u64, authority.len())
+            match parsed {
+                .Some(p) => port = p,
+                .None => fail Error { kind: .Invalid, message: "invalid port in URL" },
+            }
+        } else {
+            port = if https { 443u64 } else { 80u64 }
+        }
+        loopback = host == "::1"
+    } else {
+        let colon: Option<u64> = .None
+        let count: u64 = 0
+        for i in 0..authority.len() {
+            if authority[i] == ':' {
+                count += 1u64
+                if colon is .None { colon = .Some(i) }
+            }
+        }
+        if count > 1u64 {
+            fail Error { kind: .Invalid, message: "IPv6 host must be bracketed in URL" }
+        }
+        if colon is .Some(at) {
+            host = http_ascii_slice(authority, 0u64, at)
+            let parsed = http_parse_u64_digits(authority, at + 1u64, authority.len())
+            match parsed {
+                .Some(p) => port = p,
+                .None => fail Error { kind: .Invalid, message: "invalid port in URL" },
+            }
+        } else {
+            host = http_ascii_slice(authority, 0u64, authority.len())
+            port = if https { 443u64 } else { 80u64 }
+        }
+        loopback = host == "127.0.0.1" || host == "localhost"
+    }
+    if host.is_empty() || port == 0u64 || port > 65_535u64 {
+        fail Error { kind: .Invalid, message: "invalid URL host or port" }
+    }
+    let path: str = "/"
+    if auth_end < raw.len() {
+        let rem = raw[auth_end]
+        if rem == '#' {
+            path = "/"
+        } else if rem == '?' {
+            let out = std.bytes.Bytes.with_capacity(raw.len() - auth_end + 1u64)
+            out.push_byte('/')
+            out.push_bytes(raw[auth_end..])
+            path = out.into_str() ?? "/"
+        } else {
+            let end = raw.len()
+            let i = auth_end
+            while i < raw.len() {
+                if raw[i] == '#' {
+                    end = i
+                    break
+                }
+                i += 1u64
+            }
+            path = http_ascii_slice(raw, auth_end, end)
+        }
+    }
+    ParsedUrl { https, host, port: port.to_u16(), path, loopback }
+}
+
+priv fn build_request(req: HttpRequest, url: ParsedUrl) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + req.body.len())
+    out.push_str(Method.name(req.method))
+    out.push_byte(' ')
+    out.push_str(url.path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    if url.host.contains(":") {
+        out.push_byte('[')
+        out.push_str(url.host)
+        out.push_byte(']')
+    } else {
+        out.push_str(url.host)
+    }
+    let default_port: u16 = if url.https { 443u16 } else { 80u16 }
+    if url.port != default_port {
+        out.push_byte(':')
+        out.push_u64(url.port.to_u64())
+    }
+    out.push_str("\r\n")
+    for h in req.headers {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("Accept-Encoding: identity\r\nConnection: close\r\n")
+    let needs_length = req.method == .Post || req.method == .Put || req.body.len() > 0u64
+    if needs_length {
+        out.push_str("Content-Length: ")
+        out.push_u64(req.body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(req.body)
+    out.into_vec()
+}
+
+priv fn http_find_header_end(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len() < 4u64 || from >= buf.len() {
+        return .None
+    }
+    let i = from
+    while i + 3u64 < buf.len() {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn http_find_crlf(buf: [u8], from: u64, end: u64) -> Option<u64> {
+    if from >= end || end > buf.len() { return .None }
+    let i = from
+    while i + 1u64 < end {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn http_body_mode(buf: [u8], header_end: u64) -> (u8, u64) fails { Error } {
+    // 1 = content-length, 2 = chunked, 3 = read until EOF
+    let first_crlf = match http_find_crlf(buf, 0u64, header_end) {
+        .Some(v) => v,
+        .None => fail Error { kind: .Protocol, message: "HTTP response missing status line" },
+    }
+    let pos = first_crlf + 2u64
+    let chunked = false
+    let cl_present = false
+    let content_length: u64 = 0
+    let header_limit = header_end - 2u64
+    let cur = pos
+    while cur < header_limit {
+        let line_end = match http_find_crlf(buf, cur, header_end) {
+            .Some(v) => v,
+            .None => fail Error { kind: .Protocol, message: "malformed HTTP headers" },
+        }
+        let colon = cur
+        let found_colon = false
+        while colon < line_end {
+            if buf[colon] == ':' {
+                found_colon = true
+                break
+            }
+            colon += 1u64
+        }
+        if found_colon {
+            let name = http_ascii_slice(buf, cur, colon).trim()
+            let value = http_ascii_slice(buf, colon + 1u64, line_end).trim()
+            if http_ieq(name, "transfer-encoding") && http_contains_ci(value, "chunked") {
+                chunked = true
+            }
+            if http_ieq(name, "content-length") {
+                let vb = std.bytes.of_str(value)
+                match http_parse_u64_digits(vb, 0u64, vb.len()) {
+                    .Some(n) => {
+                        content_length = n
+                        cl_present = true
+                    }
+                    .None => fail Error { kind: .Protocol, message: "invalid HTTP Content-Length" },
+                }
+            }
+        }
+        cur = line_end + 2u64
+    }
+    if chunked {
+        return (2u8, 0u64)
+    }
+    if cl_present {
+        return (1u8, content_length)
+    }
+    (3u8, 0u64)
+}
+
+priv fn http_chunk_status(buf: [u8], header_end: u64, max_response: u64) -> ReadDecision fails { Error } {
+    let pos = header_end
+    let total: u64 = 0
+    loop {
+        let line_end = match http_find_crlf(buf, pos, buf.len()) {
+            .Some(v) => v,
+            .None => return .NeedMore,
+        }
+        let mut_size_end = line_end
+        let k = pos
+        while k < line_end {
+            if buf[k] == ';' || buf[k] == ' ' || buf[k] == '\t' {
+                mut_size_end = k
+                break
+            }
+            k += 1u64
+        }
+        let size = match http_parse_hex_digits(buf, pos, mut_size_end) {
+            .Some(v) => v,
+            .None => fail Error { kind: .Protocol, message: "invalid HTTP chunk size" },
+        }
+        let data_start = line_end + 2u64
+        if size == 0u64 {
+            // Consume optional trailer lines until an empty line.
+            let tpos = data_start
+            loop {
+                let tend = match http_find_crlf(buf, tpos, buf.len()) {
+                    .Some(v) => v,
+                    .None => return .NeedMore,
+                }
+                if tend == tpos {
+                    return .Done
+                }
+                tpos = tend + 2u64
+            }
+        }
+        if size > max_response || total > max_response - size {
+            fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+        }
+        if data_start + size + 2u64 > buf.len() {
+            return .NeedMore
+        }
+        if buf[data_start + size] != '\r' || buf[data_start + size + 1u64] != '\n' {
+            fail Error { kind: .Protocol, message: "malformed HTTP chunk terminator" }
+        }
+        total += size
+        pos = data_start + size + 2u64
+    }
+}
+
+priv fn http_check_response(buf: [u8], eof: bool, max_response: u64) -> ReadDecision fails { Error } {
+    if buf.len() > max_response {
+        fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+    }
+    let header_end = match http_find_header_end(buf, 0u64) {
+        .Some(v) => v,
+        .None => {
+            if eof {
+                fail Error { kind: .Protocol, message: "incomplete HTTP response headers" }
+            }
+            return .NeedMore
+        },
+    }
+    if header_end > max_response {
+        fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+    }
+    let (mode, length) = http_body_mode(buf, header_end)?
+    if mode == 1u8 {
+        if length > max_response || header_end > max_response - length {
+            fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+        }
+        if buf.len() >= header_end + length {
+            return .Done
+        }
+        if eof {
+            fail Error { kind: .Protocol, message: "truncated HTTP response body" }
+        }
+        return .NeedMore
+    }
+    if mode == 2u8 {
+        let decision = http_chunk_status(buf, header_end, max_response)?
+        if decision is .Done {
+            return .Done
+        }
+        if eof {
+            fail Error { kind: .Protocol, message: "truncated HTTP chunked response" }
+        }
+        return .NeedMore
+    }
+    if eof {
+        return .Done
+    }
+    .NeedMore
+}
+
+priv fn http_decode_chunked(buf: [u8], header_end: u64, max_response: u64) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let pos = header_end
+    loop {
+        let line_end = match http_find_crlf(buf, pos, buf.len()) {
+            .Some(v) => v,
+            .None => fail Error { kind: .Protocol, message: "malformed HTTP chunked response" },
+        }
+        let size_end = line_end
+        let k = pos
+        while k < line_end {
+            if buf[k] == ';' || buf[k] == ' ' || buf[k] == '\t' {
+                size_end = k
+                break
+            }
+            k += 1u64
+        }
+        let size = match http_parse_hex_digits(buf, pos, size_end) {
+            .Some(v) => v,
+            .None => fail Error { kind: .Protocol, message: "invalid HTTP chunk size" },
+        }
+        let data_start = line_end + 2u64
+        if size == 0u64 {
+            return out.into_vec()
+        }
+        if size > max_response || out.len() > max_response - size {
+            fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+        }
+        if data_start + size + 2u64 > buf.len() {
+            fail Error { kind: .Protocol, message: "truncated HTTP chunk" }
+        }
+        out.push_bytes(buf[data_start..data_start + size])
+        pos = data_start + size + 2u64
+    }
+    out.into_vec()
+}
+
+priv fn http_parse_response(buf: [u8], max_response: u64) -> HttpResponse fails { Error } {
+    if buf.len() > max_response {
+        fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+    }
+    let header_end = match http_find_header_end(buf, 0u64) {
+        .Some(v) => v,
+        .None => fail Error { kind: .Protocol, message: "incomplete HTTP response headers" },
+    }
+    let first_crlf = match http_find_crlf(buf, 0u64, header_end) {
+        .Some(v) => v,
+        .None => fail Error { kind: .Protocol, message: "missing HTTP status line" },
+    }
+    let status_line = http_ascii_slice(buf, 0u64, first_crlf)
+    if !status_line.starts_with("HTTP/1.0 ") && !status_line.starts_with("HTTP/1.1 ") {
+        fail Error { kind: .Protocol, message: "unsupported HTTP response version" }
+    }
+    let sl_bytes = std.bytes.of_str(status_line)
+    let space: u64 = 0
+    let found_space = for i in 0..sl_bytes.len() {
+        if sl_bytes[i] == ' ' {
+            space = i
+            break true
+        }
+    } else { false }
+    if !found_space {
+        fail Error { kind: .Protocol, message: "malformed HTTP status line" }
+    }
+    let pos = space + 1u64
+    let end = pos
+    while end < status_line.len() {
+        let sz = std.bytes.of_str(status_line)
+        if sz[end] == ' ' { break }
+        end += 1u64
+    }
+    let code_str = status_line[pos..end]
+    let code_bytes = std.bytes.of_str(code_str)
+    let code = match http_parse_u64_digits(code_bytes, 0u64, code_bytes.len()) {
+        .Some(v) => v,
+        .None => fail Error { kind: .Protocol, message: "invalid HTTP status code" },
+    }
+    if code < 100u64 || code > 599u64 {
+        fail Error { kind: .Protocol, message: "invalid HTTP status code" }
+    }
+    let headers: Vec<HttpHeader> = []
+    let cur = first_crlf + 2u64
+    let header_limit = header_end - 2u64
+    while cur < header_limit {
+        let line_end = match http_find_crlf(buf, cur, header_end) {
+            .Some(v) => v,
+            .None => fail Error { kind: .Protocol, message: "malformed HTTP headers" },
+        }
+        let colon = cur
+        let found_colon = false
+        while colon < line_end {
+            if buf[colon] == ':' {
+                found_colon = true
+                break
+            }
+            colon += 1u64
+        }
+        if !found_colon {
+            fail Error { kind: .Protocol, message: "malformed HTTP header line" }
+        }
+        let name = http_ascii_slice(buf, cur, colon).trim()
+        let value = http_ascii_slice(buf, colon + 1u64, line_end).trim()
+        if name.is_empty() {
+            fail Error { kind: .Protocol, message: "empty HTTP header name" }
+        }
+        headers.push(HttpHeader { name, value })
+        cur = line_end + 2u64
+    }
+    let (mode, length) = http_body_mode(buf, header_end)?
+    let body: Vec<u8> = []
+    if mode == 1u8 {
+        if length > max_response || header_end > max_response - length {
+            fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+        }
+        if buf.len() < header_end + length {
+            fail Error { kind: .Protocol, message: "truncated HTTP response body" }
+        }
+        let out = std.bytes.Bytes.with_capacity(length)
+        out.push_bytes(buf[header_end..header_end + length])
+        body = out.into_vec()
+    } else if mode == 2u8 {
+        body = http_decode_chunked(buf, header_end, max_response)?
+    } else {
+        let out = std.bytes.Bytes.with_capacity(buf.len() - header_end)
+        out.push_bytes(buf[header_end..])
+        body = out.into_vec()
+    }
+    HttpResponse { status: code.to_u16(), headers, body }
+}
+
+priv fn http_exchange_tls(
+    move conn: Connection,
+    request: [u8],
+    max_response: u64,
+) -> Vec<u8> needs { FangTls } fails { Error } {
+    defer conn.close()
+    conn.write_all(request)?
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        let decision = http_check_response(buf.view_of(), false, max_response)?
+        if decision is .Done {
+            return std.bytes.Bytes.into_vec(buf)
+        }
+        if buf.len() >= max_response {
+            fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+        }
+        let room = max_response - buf.len()
+        let take = std.num.min(16_384u64, room)
+        let tmp = std.bytes.Bytes.zeroed(take)
+        let n = conn.read_some(mut tmp.slice_mut(0u64, take))?
+        if n == 0u64 {
+            let _ = http_check_response(buf.view_of(), true, max_response)?
+            return std.bytes.Bytes.into_vec(buf)
+        }
+        buf.push_bytes(tmp.view_range(0u64, n))
+        if buf.len() > max_response {
+            fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+        }
+    }
+    std.bytes.Bytes.into_vec(buf)
+}
+
+priv fn http_exchange_tcp(
+    move stream: TcpStream,
+    request: [u8],
+    max_response: u64,
+) -> Vec<u8> needs { FangTls } fails { Error } {
+    defer stream.close()
+    stream.write_all(request)?
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        let decision = http_check_response(buf.view_of(), false, max_response)?
+        if decision is .Done {
+            return std.bytes.Bytes.into_vec(buf)
+        }
+        if buf.len() >= max_response {
+            fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+        }
+        let room = max_response - buf.len()
+        let take = std.num.min(16_384u64, room)
+        let tmp = std.bytes.Bytes.zeroed(take)
+        let n = stream.read_some(mut tmp.slice_mut(0u64, take))?
+        if n == 0u64 {
+            let _ = http_check_response(buf.view_of(), true, max_response)?
+            return std.bytes.Bytes.into_vec(buf)
+        }
+        buf.push_bytes(tmp.view_range(0u64, n))
+        if buf.len() > max_response {
+            fail Error { kind: .LimitExceeded, message: "HTTP response exceeds configured limit" }
+        }
+    }
+    std.bytes.Bytes.into_vec(buf)
+}
+
+/// Verified HTTPS/1.1 request. Empty `ca_pem` uses the system trust store;
+/// non-empty `ca_pem` is an exclusive CA PEM bundle. Plaintext HTTP is refused
+/// unless `req.allow_insecure_loopback_http` is true AND the host is exactly
+/// `127.0.0.1`, `localhost` or `::1`.
+pub fn https_request(req: HttpRequest, ca_pem: [u8]) -> HttpResponse
+    needs { FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { Error } {
+    if req.max_response_bytes == 0u64 {
+        fail Error { kind: .Invalid, message: "max_response_bytes must be greater than zero" }
+    }
+    if ca_pem.len() > MAX_CA_BYTES {
+        fail Error { kind: .Invalid, message: "explicit CA PEM bundle exceeds 4 MiB" }
+    }
+    match http_validate_headers(req.headers) {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    let url = parse_url(req.url)?
+    let request = build_request(req, url)
+    let options = Options {
+        connect_timeout_ms: req.connect_timeout_ms,
+        io_timeout_ms: req.io_timeout_ms,
+    }
+    if !url.https {
+        if !req.allow_insecure_loopback_http {
+            fail Error {
+                kind: .Invalid,
+                message: "plaintext HTTP refused; set allow_insecure_loopback_http only for loopback testing",
+            }
+        }
+        if !url.loopback {
+            fail Error { kind: .Invalid, message: "plaintext HTTP is only allowed for loopback hosts" }
+        }
+        let stream = connect_tcp(url.host, url.port, options)?
+        let raw = http_exchange_tcp(move stream, request.view_of(), req.max_response_bytes)?
+        return http_parse_response(raw.view_of(), req.max_response_bytes)?
+    }
+    let conn = if ca_pem.len() > 0u64 {
+        connect_tls_with_ca(url.host, url.port, HTTPS_ALPN, ca_pem, options)?
+    } else {
+        connect_tls(url.host, url.port, HTTPS_ALPN, options)?
+    }
+    let raw = http_exchange_tls(move conn, request.view_of(), req.max_response_bytes)?
+    http_parse_response(raw.view_of(), req.max_response_bytes)?
+}
+
+/// Convenience GET helper with the system trust store (or explicit CA PEM).
+pub fn https_get(url: str, ca_pem: [u8]) -> HttpResponse
+    needs { FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { Error } {
+    https_request(HttpRequest { method: .Get, url: url.clone() }, ca_pem)?
+}

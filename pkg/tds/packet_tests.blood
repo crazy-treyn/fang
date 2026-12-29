@@ -1,0 +1,473 @@
+namespace fang.tds
+
+priv fn read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("testdata/$name") catch {
+        std.sys.IoError { .. } => std.sys.Fs.read_text("pkg/tds/testdata/$name")?
+        _ => ?
+    }
+    let compact = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(text) {
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { compact.push_byte(b) }
+    }
+    let out = std.bytes.Bytes.with_capacity(compact.len() / 2)
+    out.push_hex_decoded(std.bytes.to_str(compact.view_of())?)?
+    out.into_vec()
+}
+
+priv fn header_failure(src: [u8], limits: Limits) -> Error {
+    try {
+        let _ = decode_header(src, limits)?
+        Error { kind: .Poisoned, at: 0 }
+    } catch {
+        Error { kind, at } => Error { kind, at }
+    }
+}
+
+priv fn packet_failure(src: [u8], limits: Limits) -> Error {
+    try {
+        let _ = decode_packet(src, limits)?
+        Error { kind: .Poisoned, at: 0 }
+    } catch {
+        Error { kind, at } => Error { kind, at }
+    }
+}
+
+priv fn encode_message_failure(want: PacketType, payload: [u8], options: MessageOptions, limits: Limits) -> Error {
+    try {
+        let _ = encode_message(want, payload, options, limits)?
+        Error { kind: .Poisoned, at: 0 }
+    } catch {
+        Error { kind: why, at } => Error { kind: why, at }
+    }
+}
+
+priv fn encode_packet_failure(want: PacketType, options: PacketOptions, payload: [u8], limits: Limits) -> Error {
+    try {
+        let _ = encode_packet(want, options, payload, limits)?
+        Error { kind: .Poisoned, at: 0 }
+    } catch {
+        Error { kind: why, at } => Error { kind: why, at }
+    }
+}
+
+priv fn limits_failure(limits: Limits) -> Error {
+    try {
+        Limits.check(limits)?
+        Error { kind: .Poisoned, at: 0 }
+    } catch {
+        Error { kind, at } => Error { kind, at }
+    }
+}
+
+priv fn push_failure(mut d: Decoder, data: [u8]) -> Error {
+    try {
+        let _ = d.push(data)?
+        Error { kind: .Poisoned, at: 0 }
+    } catch {
+        Error { kind, at } => Error { kind, at }
+    }
+}
+
+priv fn finish_failure(d: Decoder) -> Error {
+    try {
+        finish(d)?
+        Error { kind: .Poisoned, at: 0 }
+    } catch {
+        Error { kind, at } => Error { kind, at }
+    }
+}
+
+priv fn bytes_filled(count: u64, value: u8) -> Vec<u8> {
+    let out = Vec.with_capacity(count)
+    for _ in 0..count { out.push(value) }
+    out
+}
+
+priv fn pattern_bytes(count: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(count)
+    for i in 0..count { out.push(((i * 17 + 3) & 255).to_u8()) }
+    out
+}
+
+test "packet type codes match the MS-TDS table and unused values are refused" {
+    let codes = [1u8, 2, 3, 4, 6, 7, 8, 14, 16, 17, 18]
+    let kinds = [
+        PacketType.SqlBatch, PacketType.PreTds7Login, PacketType.Rpc, PacketType.TabularResult,
+        PacketType.Attention, PacketType.BulkLoad, PacketType.FederatedAuthToken,
+        PacketType.TransactionManager, PacketType.Login7, PacketType.Sspi, PacketType.PreLogin,
+    ]
+    assert codes.len() == kinds.len()
+    for i in 0..codes.len() {
+        assert kinds[i].code() == codes[i]
+        let .Some(decoded) = PacketType.from_code(codes[i]) else { fail Error { kind: .Poisoned, at: 0 } }
+        assert decoded == kinds[i]
+        assert PacketType.name(decoded) != ""
+    }
+    for code in [0u8, 5, 9, 10, 11, 12, 13, 15, 19, 255] {
+        assert PacketType.from_code(code).is_none()
+    }
+}
+
+test "status bits decode known flags and ignore undefined bits" {
+    assert Status.from_byte(0xFF) == Status {
+        eom: true, ignore_event: true, reset_connection: true, reset_skip_tran: true,
+    }
+    assert Status.from_byte(0x80) == Status {}
+    assert Status.from_byte(0x05) == Status { eom: true }
+    assert Status.to_byte(Status { eom: true, ignore_event: true }) == 0x03
+    assert Status.to_byte(Status { reset_connection: true }) == 0x08
+    assert Status.to_byte(Status { reset_skip_tran: true }) == 0x10
+}
+
+test "MS-TDS 4.1 pre-login request decodes, encodes and streams byte by byte" {
+    provide { std.sys.Host } {
+        let raw = read_fixture("ms_tds_4_1_prelogin.hex")?
+        assert raw.len() == 47
+        let limits = Limits {}
+        let expected = Header {
+            kind: .PreLogin,
+            status: Status { eom: true },
+            length: 47,
+            spid: 0,
+            packet_id: 1,
+            window: 0,
+        }
+        let header = decode_header(raw.view_of(), limits)?
+        assert header == expected
+        let packet = decode_packet(raw.view_of(), limits)?
+        assert packet.header == expected
+        assert std.bytes.eq(packet.payload.view_of(), raw[8..47])
+        assert std.bytes.eq(encode_header(header, limits)?.view_of()[0..8], raw[0..8])
+        assert encode_message(.PreLogin, packet.payload.view_of(), MessageOptions {}, limits)? == raw
+
+        let d = Decoder.new(limits)?
+        for i in 0..raw.len() {
+            let msgs = d.push(raw[i..i + 1])?
+            if i + 1 < raw.len() {
+                assert msgs.len() == 0
+            } else {
+                assert msgs.len() == 1
+                assert msgs[0].kind == .PreLogin
+                assert msgs[0].packets == 1
+                assert std.bytes.eq(msgs[0].payload.view_of(), packet.payload.view_of())
+            }
+        }
+        finish(d)?
+    }
+}
+
+test "MS-TDS 4.6 SQL batch request round trips and accepts arbitrary chunks" {
+    provide { std.sys.Host } {
+        let raw = read_fixture("ms_tds_4_6_sqlbatch.hex")?
+        assert raw.len() == 92
+        let limits = Limits {}
+        let packet = decode_packet(raw.view_of(), limits)?
+        assert packet.header.kind == .SqlBatch
+        assert packet.header.status == Status { eom: true }
+        assert packet.header.length == 92
+        assert packet.header.packet_id == 1
+        assert packet.payload.len() == 84
+        assert packet.payload[0] == 0x16
+        assert encode_message(.SqlBatch, packet.payload.view_of(), MessageOptions {}, limits)? == raw
+
+        let d = Decoder.new(limits)?
+        let first = d.push(raw[0..3])?
+        assert first.len() == 0
+        let second = d.push(raw[3..17])?
+        assert second.len() == 0
+        let third = d.push(raw[17..92])?
+        assert third.len() == 1
+        assert third[0].kind == .SqlBatch
+        assert third[0].packets == 1
+        assert std.bytes.eq(third[0].payload.view_of(), packet.payload.view_of())
+        finish(d)?
+    }
+}
+
+test "fragmented golden message assembles at EOM with matching packet IDs" {
+    provide { std.sys.Host } {
+        let raw = read_fixture("fragment_512.hex")?
+        assert raw.len() == 536
+        assert raw[0] == 1 && raw[1] == 0 && raw[6] == 1
+        assert raw[512] == 1 && raw[512 + 1] == 1 && raw[512 + 6] == 2
+        let limits = Limits { packet_size: 512 }
+        let expected = pattern_bytes(520)
+        let first = decode_header(raw[0..8], limits)?
+        assert first.status.eom == false
+        assert first.length == 512
+        assert first.packet_id == 1
+        let second = decode_header(raw[512..520], limits)?
+        assert second.status.eom == true
+        assert second.length == 24
+        assert second.packet_id == 2
+
+        let d = Decoder.new(limits)?
+        assert d.push(raw[0..512])?.len() == 0
+        assert finish_failure(d) == Error { kind: .IncompleteMessage { packets: 1, bytes: 504 }, at: 512 }
+        let msgs = d.push(raw[512..536])?
+        assert msgs.len() == 1
+        assert msgs[0].kind == .SqlBatch
+        assert msgs[0].packets == 2
+        assert msgs[0].payload == expected
+        finish(d)?
+
+        let encoded = encode_message(.SqlBatch, expected.view_of(), MessageOptions {}, limits)?
+        assert encoded == raw
+
+        let one_byte = Decoder.new(limits)?
+        for i in 0..raw.len() {
+            let msgs = one_byte.push(raw[i..i + 1])?
+            if i + 1 < raw.len() { assert msgs.len() == 0 } else { assert msgs.len() == 1 && msgs[0].payload == expected }
+        }
+        finish(one_byte)?
+    }
+}
+
+test "unknown status bits and nonzero SPID, PacketID and Window are tolerated" {
+    provide { std.sys.Host } {
+        let raw = read_fixture("status_ignore_unknown.hex")?
+        assert raw.len() == 12
+        let limits = Limits {}
+        let h = decode_header(raw.view_of(), limits)?
+        assert h.kind == .SqlBatch
+        assert h.status.eom && h.status.ignore_event
+        assert !h.status.reset_connection && !h.status.reset_skip_tran
+        assert h.length == 12
+        assert h.spid == 0x1234
+        assert h.packet_id == 0xFE
+        assert h.window == 0x7F
+        // The undefined 0x80 bit is ignored on decode and never re-emitted.
+        assert Status.to_byte(h.status) == 0x03
+        let d = Decoder.new(limits)?
+        let msgs = d.push(raw.view_of())?
+        assert msgs.len() == 1
+        assert msgs[0].packets == 1
+        assert msgs[0].payload.len() == 4
+        assert msgs[0].payload[0] == 0xDE && msgs[0].payload[1] == 0xAD
+        assert msgs[0].payload[2] == 0xBE && msgs[0].payload[3] == 0xEF
+        finish(d)?
+    }
+}
+
+test "concatenated messages and zero-length pushes preserve EOM boundaries" {
+    provide { std.sys.Host } {
+        let pre = read_fixture("ms_tds_4_1_prelogin.hex")?
+        let sql = read_fixture("ms_tds_4_6_sqlbatch.hex")?
+        let all = std.bytes.Bytes.with_capacity(pre.len() + sql.len())
+        all.push_bytes(pre.view_of())
+        all.push_bytes(sql.view_of())
+        let bytes = all.into_vec()
+        let d = Decoder.new(Limits {})?
+        assert d.push([])?.len() == 0
+        let first = d.push(bytes[0..40])?
+        assert first.len() == 0
+        let second = d.push(bytes[40..47])?
+        assert second.len() == 1 && second[0].kind == .PreLogin
+        let third = d.push(bytes[47..bytes.len()])?
+        assert third.len() == 1 && third[0].kind == .SqlBatch
+        assert third[0].payload.len() == 84
+        assert d.push([])?.len() == 0
+        finish(d)?
+        assert d.offset() == bytes.len()
+    }
+}
+
+test "malformed headers, packets and fragments fail with explicit errors" {
+    provide { std.sys.Host } {
+        let limits = Limits {}
+        let unknown = read_fixture("malformed_unknown_type.hex")?
+        assert header_failure(unknown.view_of(), limits) == Error { kind: .UnknownPacketType { code: 0 }, at: 0 }
+        let short = read_fixture("malformed_short_length.hex")?
+        assert header_failure(short.view_of(), limits) == Error { kind: .PacketTooShort { length: 7 }, at: 0 }
+        let over = read_fixture("malformed_over_packet_size.hex")?
+        assert header_failure(over.view_of(), limits) == Error { kind: .PacketTooLong { length: 4097, limit: 4096 }, at: 0 }
+        let ignore = read_fixture("malformed_ignore_without_eom.hex")?
+        assert header_failure(ignore.view_of(), limits) == Error { kind: .IgnoreEventWithoutEom { raw: 0x02 }, at: 0 }
+        let conflict = read_fixture("malformed_reset_conflict.hex")?
+        assert header_failure(conflict.view_of(), limits) == Error { kind: .ResetFlagsConflict { raw: 0x18 }, at: 0 }
+
+        let changed = read_fixture("malformed_fragment_type_change.hex")?
+        let d = Decoder.new(limits)?
+        assert push_failure(mut d, changed.view_of()) == Error { kind: .FragmentTypeChanged { expected: .SqlBatch, got: .Rpc }, at: 8 }
+        assert push_failure(mut d, changed.view_of()) == Error { kind: .Poisoned, at: 16 }
+
+        let head = read_fixture("truncated_header.hex")?
+        assert header_failure(head.view_of(), limits) == Error { kind: .TruncatedHeader { got: 3 }, at: 0 }
+        let d2 = Decoder.new(limits)?
+        assert d2.push(head.view_of())?.len() == 0
+        assert finish_failure(d2) == Error { kind: .TruncatedHeader { got: 3 }, at: 0 }
+
+        let tail = read_fixture("truncated_packet.hex")?
+        assert packet_failure(tail.view_of(), limits) == Error { kind: .TruncatedPacket { declared: 16, got: 10 }, at: 0 }
+        let d3 = Decoder.new(limits)?
+        assert d3.push(tail.view_of())?.len() == 0
+        assert finish_failure(d3) == Error { kind: .TruncatedPacket { declared: 16, got: 10 }, at: 0 }
+
+        let valid = read_fixture("ms_tds_4_1_prelogin.hex")?
+        let trailing = std.bytes.Bytes.with_capacity(valid.len() + 1)
+        trailing.push_bytes(valid.view_of())
+        trailing.push_byte(0xAA)
+        let longer = trailing.into_vec()
+        assert packet_failure(longer.view_of(), limits) == Error { kind: .TrailingBytes { expected: 47, got: 48 }, at: 47 }
+    }
+}
+
+test "reset and ignore status rules follow TDS 7.x revisions and event types" {
+    let base = Limits {}
+    let reset_eom = [1u8, 0x09, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00]
+    let reset70 = Limits { version: .Tds70 }
+    assert header_failure(reset_eom, reset70) == Error { kind: .ResetConnectionUnsupported { raw: 0x09 }, at: 0 }
+    assert decode_header(reset_eom, Limits { version: .Tds71 })?.status.reset_connection
+
+    let attention = [6u8, 0x09, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00]
+    assert header_failure(attention, base) == Error { kind: .ResetWrongPacketType { kind: .Attention, raw: 0x09 }, at: 0 }
+    let rpc = [3u8, 0x11, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00]
+    assert decode_header(rpc, base)?.status.reset_skip_tran
+    assert header_failure(rpc, Limits { version: .Tds72 }) == Error { kind: .ResetSkipTranUnsupported { raw: 0x11 }, at: 0 }
+    assert decode_header(rpc, Limits { version: .Tds73A })?.kind == .Rpc
+    assert decode_header(rpc, Limits { version: .Tds73B })?.kind == .Rpc
+
+    let options = MessageOptions { reset_connection: true }
+    let payload = bytes_filled(8, 0x41)
+    assert encode_message_failure(.SqlBatch, payload.view_of(), options, reset70) == Error { kind: .ResetConnectionUnsupported { raw: 0x09 }, at: 0 }
+    assert encode_message_failure(.Attention, [], MessageOptions { reset_skip_tran: true }, base) == Error {
+        kind: .ResetWrongPacketType { kind: .Attention, raw: 0x11 }, at: 0,
+    }
+    assert encode_message_failure(.SqlBatch, payload.view_of(), MessageOptions {
+        reset_connection: true, reset_skip_tran: true,
+    }, base) == Error { kind: .ResetFlagsConflict { raw: 0x19 }, at: 0 }
+    let ignored = encode_message(.Rpc, payload.view_of(), MessageOptions { ignore_event: true }, base)?
+    assert ignored[1] == 0x03
+
+    let fragmented = encode_message(.SqlBatch, pattern_bytes(520).view_of(), MessageOptions {
+        reset_connection: true, ignore_event: true, packet_id: 255, spid: 0x1234,
+    }, Limits { packet_size: 512 })?
+    assert fragmented.len() == 536
+    assert fragmented[0] == 1 && fragmented[1] == 0x08 && fragmented[6] == 255
+    assert std.bytes.load_u16_be(fragmented.view_of(), 4) == 0x1234
+    assert fragmented[512] == 1 && fragmented[512 + 1] == 0x03 && fragmented[512 + 6] == 0
+
+    let decoder = Decoder.new(Limits { packet_size: 512 })?
+    let _ = decoder.push(fragmented.view_of()[..512])?
+    let complete = decoder.push(fragmented.view_of()[512..])?
+    assert complete.len() == 1
+    assert complete[0].status == Status { eom: true, ignore_event: true, reset_connection: true }
+    let next = decoder.push(encode_message(.SqlBatch, [], MessageOptions {}, base)?.view_of())?
+    assert next[0].status == Status { eom: true }
+    finish(decoder)?
+
+    // A reset bit outside the first fragment is ignored as the spec requires.
+    let first = encode_packet(.SqlBatch, PacketOptions {}, bytes_filled(504, 0x31).view_of(), Limits { packet_size: 512 })?
+    let ignored_reset = [1u8, 0x09, 0x00, 0x0C, 0x00, 0x00, 0x02, 0x00, 0xDE, 0xAD, 0xBE, 0xEF]
+    let stream = std.bytes.Bytes.with_capacity(524)
+    stream.push_bytes(first.view_of())
+    stream.push_bytes(ignored_reset)
+    let bytes = stream.into_vec()
+    let dr = Decoder.new(base)?
+    let msgs = dr.push(bytes.view_of())?
+    assert msgs.len() == 1 && msgs[0].packets == 2 && msgs[0].payload.len() == 508
+    assert !msgs[0].status.reset_connection
+    finish(dr)?
+}
+
+test "negotiated packet size and message ceilings are enforced exactly" {
+    let l512 = Limits { packet_size: 512, max_message_bytes: 1024, max_packets_per_message: 3 }
+    let payload = bytes_filled(1024, 0x5A)
+    let raw = encode_message(.SqlBatch, payload.view_of(), MessageOptions {}, l512)?
+    assert raw.len() == 1048
+    assert std.bytes.load_u16_be(raw.view_of(), 2) == 512
+    assert std.bytes.load_u16_be(raw.view_of(), 512 + 2) == 512
+    assert std.bytes.load_u16_be(raw.view_of(), 1024 + 2) == 24
+    assert raw[1] == 0 && raw[512 + 1] == 0 && raw[1024 + 1] == 1
+    assert raw[512 + 6] == 2 && raw[1024 + 6] == 3
+    let d = Decoder.new(l512)?
+    let msgs = d.push(raw.view_of())?
+    assert msgs.len() == 1 && msgs[0].packets == 3 && msgs[0].payload == payload
+    finish(d)?
+
+    let too_many_packets = Limits { packet_size: 512, max_message_bytes: 1024, max_packets_per_message: 2 }
+    assert encode_message_failure(.SqlBatch, payload.view_of(), MessageOptions {}, too_many_packets) == Error {
+        kind: .TooManyPackets { packets: 3, limit: 2 }, at: 0,
+    }
+    let payload_over = bytes_filled(1025, 0x5A)
+    assert encode_message_failure(.SqlBatch, payload_over.view_of(), MessageOptions {}, l512) == Error {
+        kind: .PayloadTooLarge { bytes: 1025, limit: 1024 }, at: 0,
+    }
+
+    let max_wire = Limits { packet_size: 32767 }
+    let big = bytes_filled(32759, 0x7F)
+    let edge = encode_packet(.Rpc, PacketOptions { status: Status { eom: true } }, big.view_of(), max_wire)?
+    assert edge.len() == 32767
+    assert std.bytes.load_u16_be(edge.view_of(), 2) == 32767
+    let over_big = bytes_filled(32760, 0x7F)
+    assert encode_packet_failure(.Rpc, PacketOptions { status: Status { eom: true } }, over_big.view_of(), max_wire) == Error {
+        kind: .PacketTooLong { length: 32768, limit: 32767 }, at: 0,
+    }
+    let two_max = encode_message(.Rpc, over_big.view_of(), MessageOptions {}, max_wire)?
+    assert two_max.len() == 32776
+    assert std.bytes.load_u16_be(two_max.view_of(), 2) == 32767
+    assert two_max[1] == 0 && two_max[32767 + 1] == 1
+    assert std.bytes.load_u16_be(two_max.view_of(), 32767 + 2) == 9
+
+    let default_limits = Limits {}
+    let edge4088 = bytes_filled(4088, 0x11)
+    let single = encode_packet(.SqlBatch, PacketOptions {}, edge4088.view_of(), default_limits)?
+    assert single.len() == 4096
+    assert decode_packet(single.view_of(), default_limits)?.payload == edge4088
+    let edge4089 = bytes_filled(4089, 0x11)
+    assert encode_packet_failure(.SqlBatch, PacketOptions {}, edge4089.view_of(), default_limits) == Error {
+        kind: .PacketTooLong { length: 4097, limit: 4096 }, at: 0,
+    }
+    assert encode_packet_failure(.SqlBatch, PacketOptions {}, bytes_filled(100, 0x11).view_of(), default_limits) == Error {
+        kind: .NonFinalPacketNotFull { length: 108, packet_size: 4096 }, at: 0,
+    }
+    let pre73 = Limits { version: .Tds72 }
+    let short_nonfinal = encode_packet(.SqlBatch, PacketOptions {}, bytes_filled(100, 0x11).view_of(), pre73)?
+    assert short_nonfinal.len() == 108
+}
+
+test "stream message bounds trigger before excess payload is retained" {
+    let l512 = Limits { packet_size: 512, max_message_bytes: 600, max_packets_per_message: 100 }
+    let d = Decoder.new(l512)?
+    let first_payload = bytes_filled(504, 0x22)
+    let first = encode_packet(.SqlBatch, PacketOptions {}, first_payload.view_of(), l512)?
+    assert first.len() == 512
+    assert d.push(first.view_of())?.len() == 0
+    // A second packet declares 105 bytes total, so 97 payload bytes would make 601.
+    let second_header = [1u8, 0x01, 0x00, 105, 0x00, 0x00, 0x02, 0x00]
+    assert push_failure(mut d, second_header) == Error {
+        kind: .MessageTooLarge { used: 504, packet: 97, limit: 600 }, at: 512,
+    }
+
+    let l_packets = Limits { max_packets_per_message: 2 }
+    let dp = Decoder.new(l_packets)?
+    let empty_nonfinal = [1u8, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00]
+    let two = std.bytes.Bytes.with_capacity(16)
+    two.push_bytes(empty_nonfinal)
+    two.push_bytes(empty_nonfinal)
+    let two_bytes = two.into_vec()
+    assert dp.push(two_bytes.view_of())?.len() == 0
+    assert push_failure(mut dp, empty_nonfinal) == Error {
+        kind: .TooManyPackets { packets: 3, limit: 2 }, at: 16,
+    }
+
+    let bad_size = Limits { packet_size: 511 }
+    assert limits_failure(bad_size) == Error { kind: .BadPacketSize { size: 511 }, at: 0 }
+    assert limits_failure(Limits { packet_size: 32768 }) == Error { kind: .BadPacketSize { size: 32768 }, at: 0 }
+    assert limits_failure(Limits { max_message_bytes: 0 }) == Error { kind: .BadMessageLimit { limit: 0 }, at: 0 }
+    assert limits_failure(Limits { max_packets_per_message: 0 }) == Error { kind: .BadPacketLimit { limit: 0 }, at: 0 }
+    let bad_header = [1u8, 0x01, 0x10, 0x01, 0x00, 0x00, 0x01, 0x00]
+    assert header_failure(bad_header, Limits {}) == Error { kind: .PacketTooLong { length: 4097, limit: 4096 }, at: 0 }
+    assert header_failure([1u8, 0x01, 0xFF, 0xFF, 0x00, 0x00, 0x01, 0x00], Limits {}) == Error {
+        kind: .PacketTooLong { length: 65535, limit: 4096 }, at: 0,
+    }
+
+    let empty = encode_message(.Attention, [], MessageOptions {}, Limits {})?
+    assert empty.len() == 8
+    assert empty[0] == 6 && empty[1] == 1 && empty[2] == 0 && empty[3] == 8
+    assert empty[4] == 0 && empty[5] == 0 && empty[6] == 1 && empty[7] == 0
+    let de = Decoder.new(Limits {})?
+    let got = de.push(empty.view_of())?
+    assert got.len() == 1 && got[0].kind == .Attention && got[0].packets == 1 && got[0].payload.len() == 0
+    finish(de)?
+}

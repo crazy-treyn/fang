@@ -1,0 +1,11 @@
+/// Pure-Blood TDS 7.4 and 8.0 wire codecs: packet framing, PRELOGIN, SQL-auth
+/// and Entra FEDAUTH LOGIN7, routing tokens, SQLBatch and typed results.
+///
+/// No sockets, TLS, environment variables, credentials storage or FFI.
+Package {
+    name: "fang.tds"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "fang.core" }]
+}

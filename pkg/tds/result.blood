@@ -1,0 +1,1896 @@
+/// Pure typed decoder for server-to-client TDS 7.x/8.0 result token streams.
+///
+/// Decodes COLMETADATA, ROW, NBCROW, ERROR, INFO, ENVCHANGE, DONE,
+/// DONEPROC and DONEINPROC with bounded memory using caller-provided
+/// `fang.core.Limits`. Supported column types include all fixed integer/bit/
+/// float/datetime/money forms, nullable numeric types, DECIMAL/NUMERIC,
+/// DATE/TIME/DATETIME2/DATETIMEOFFSET, CHAR/VARCHAR/NCHAR/NVARCHAR,
+/// BINARY/VARBINARY, UNIQUEIDENTIFIER and PLP `(MAX)` character/binary types.
+namespace fang.tds
+
+/// Token codes implemented by this decoder (MS-TDS section 2.2.5.2).
+pub const RESULT_TOKEN_COLMETADATA: u8 = 0x81
+pub const RESULT_TOKEN_ROW: u8 = 0xD1
+pub const RESULT_TOKEN_NBCROW: u8 = 0xD2
+pub const RESULT_TOKEN_DONE: u8 = 0xFD
+pub const RESULT_TOKEN_DONEPROC: u8 = 0xFE
+pub const RESULT_TOKEN_DONEINPROC: u8 = 0xFF
+pub const RESULT_TOKEN_ERROR: u8 = 0xAA
+pub const RESULT_TOKEN_INFO: u8 = 0xAB
+pub const RESULT_TOKEN_ENVCHANGE: u8 = 0xE3
+
+/// Typed column family for the supported TDS result subset.
+@derive(Copy, Eq, Show)
+pub enum ResultColumnType {
+    TinyInt
+    SmallInt
+    Int
+    BigInt
+    Bit
+    Real
+    Float
+    Decimal
+    Date
+    Time
+    DateTime2
+    DateTimeOffset
+    SmallDateTime
+    DateTime
+    Money
+    SmallMoney
+    Char
+    VarChar
+    NChar
+    NVarChar
+    Binary
+    VarBinary
+    UniqueIdentifier
+}
+
+/// Short SQL type name for a decoded column family.
+pub fn ResultColumnType.name(kind: ResultColumnType) -> str {
+    match kind {
+        .TinyInt => "TINYINT"
+        .SmallInt => "SMALLINT"
+        .Int => "INT"
+        .BigInt => "BIGINT"
+        .Bit => "BIT"
+        .Real => "REAL"
+        .Float => "FLOAT"
+        .Decimal => "DECIMAL"
+        .Date => "DATE"
+        .Time => "TIME"
+        .DateTime2 => "DATETIME2"
+        .DateTimeOffset => "DATETIMEOFFSET"
+        .SmallDateTime => "SMALLDATETIME"
+        .DateTime => "DATETIME"
+        .Money => "MONEY"
+        .SmallMoney => "SMALLMONEY"
+        .Char => "CHAR"
+        .VarChar => "VARCHAR"
+        .NChar => "NCHAR"
+        .NVarChar => "NVARCHAR"
+        .Binary => "BINARY"
+        .VarBinary => "VARBINARY"
+        .UniqueIdentifier => "UNIQUEIDENTIFIER"
+    }
+}
+
+/// One decoded column descriptor from `COLMETADATA`.
+@derive(Eq, Show)
+pub struct ResultColumn {
+    pub name: str
+    pub kind: ResultColumnType
+    pub nullable: bool
+    pub max_length: u64
+    pub precision: u8 = 0
+    pub scale: u8 = 0
+}
+
+/// Convert to the shared fang.core column descriptor.
+pub fn ResultColumn.meta(c: ResultColumn) -> fang.core.ColumnMeta {
+    fang.core.ColumnMeta {
+        name: c.name.clone(),
+        type_name: ResultColumnType.name(c.kind),
+        nullable: c.nullable,
+        precision: c.precision,
+        scale: c.scale,
+    }
+}
+
+/// One decoded row, in `COLMETADATA` column order.
+@derive(Show)
+pub struct ResultRow {
+    pub values: Vec<fang.core.Value>
+}
+
+/// One result set: column metadata and all following rows.
+@derive(Show)
+pub struct ResultSet {
+    pub columns: Vec<ResultColumn>
+    pub rows: Vec<ResultRow>
+}
+
+/// Which DONE-family token produced a status record.
+@derive(Copy, Eq, Show)
+pub enum ResultDoneKind {
+    Done
+    DoneProc
+    DoneInProc
+}
+
+/// Typed bits from the DONE token `Status` field (MS-TDS section 2.2.7.6).
+@derive(Copy, Eq, Show)
+pub struct ResultDoneStatus {
+    pub more: bool
+    pub error: bool
+    pub in_transaction: bool
+    pub count_valid: bool
+    pub attention: bool
+    pub server_error: bool
+}
+
+/// One decoded DONE, DONEPROC or DONEINPROC token.
+@derive(Copy, Eq, Show)
+pub struct ResultDone {
+    pub raw_status: u16
+    pub status: ResultDoneStatus
+    pub cur_cmd: u16
+    pub row_count: u64
+    pub kind: ResultDoneKind
+}
+
+/// Complete decoded token stream.
+@derive(Show)
+pub struct ResultBatch {
+    pub sets: Vec<ResultSet>
+    pub done: Vec<ResultDone>
+    pub errors: Vec<ServerMessage>
+    pub info: Vec<ServerMessage>
+    pub env_changes: Vec<EnvChange>
+    /// Active transaction descriptor (0 in autocommit mode), updated from
+    /// ENVCHANGE types 8 BeginTransaction, 9 CommitTransaction and
+    /// 10 RollbackTransaction.
+    pub transaction_descriptor: u64 = 0
+    /// Last negotiated packet size from ENVCHANGE type 4, if any.
+    pub packet_size: Option<u64> = .None
+}
+
+/// Explicit fail-closed error kind. `at` in [[ResultError]] is the zero-based
+/// byte offset in the token slice where the problem was detected.
+@derive(Copy, Eq, Show)
+pub enum ResultErrorKind {
+    BadColumnLimit { limit: u64 }
+    BadRowLimit { limit: u64 }
+    BadValueLimit { limit: u64 }
+    BadInputLimit { limit: u64 }
+    InputTooLarge { bytes: u64, limit: u64 }
+    Truncated { need: u64, left: u64 }
+    UnsupportedToken { token: u8 }
+    UnsupportedType { code: u8 }
+    UnsupportedLength { code: u8, length: u64 }
+    UnsupportedNoMetadata
+    UnsupportedEncryption
+    TooManyColumns { count: u64, limit: u64 }
+    TooManyRows { rows: u64, limit: u64 }
+    InvalidUtf16
+    InvalidUtf8 { code: u8 }
+    UnsupportedTextEncoding { code: u8 }
+    InvalidDateRange { days: u64 }
+    InvalidTimeRange { ticks: u64 }
+    InvalidTimeScale { scale: u8 }
+    InvalidDecimalPrecision { precision: u8 }
+    InvalidDecimalScale { precision: u8, scale: u8 }
+    InvalidDecimalSign { sign: u8 }
+    DecimalOverflow { precision: u8 }
+    InvalidValueLength { code: u8, length: u64 }
+    ValueLengthMismatch { expected: u64, got: u64 }
+    ValueExceedsLimit { bytes: u64, limit: u64 }
+    ValueExceedsColumn { bytes: u64, max: u64 }
+    InvalidBitValue { value: u8 }
+    NullMarkerInNbcRow { column: u64 }
+    InvalidGuidLength { length: u64 }
+    InvalidPlpLength { length: u64 }
+    PlpLengthMismatch { expected: u64, got: u64 }
+    RowWithoutMetadata
+    MissingDone
+    TrailingBytes { bytes: u64 }
+    MalformedToken { cause: TokenErrorKind }
+}
+
+/// An explicit result decoding error and its token-slice byte offset.
+@derive(Copy, Eq, Show)
+pub struct ResultError {
+    pub kind: ResultErrorKind
+    pub at: u64
+}
+
+/// Private wire encoding tag preserving fixed vs nullable/PLP distinctions.
+@derive(Copy, Eq)
+priv enum ResultWire {
+    TinyIntFixed
+    SmallIntFixed
+    IntFixed
+    BigIntFixed
+    BitFixed
+    RealFixed
+    FloatFixed
+    SmallDateTimeFixed
+    DateTimeFixed
+    MoneyFixed
+    SmallMoneyFixed
+    TinyIntN
+    SmallIntN
+    IntN
+    BigIntN
+    BitN
+    RealN
+    FloatN
+    SmallDateTimeN
+    DateTimeN
+    MoneyN { max_length: u64 }
+    Date
+    Time { scale: u8, max_length: u64 }
+    DateTime2 { scale: u8, max_length: u64 }
+    DateTimeOffset { scale: u8, max_length: u64 }
+    DecimalN { max_length: u64, precision: u8, scale: u8 }
+    VarChar { max_length: u64, utf8: bool, plp: bool }
+    Char { max_length: u64, utf8: bool, plp: bool }
+    NVarChar { max_length: u64, plp: bool }
+    NChar { max_length: u64, plp: bool }
+    VarBinary { max_length: u64, plp: bool }
+    Binary { max_length: u64, plp: bool }
+    UniqueIdentifier { max_length: u64 }
+}
+
+@derive(Copy, Eq)
+priv struct ResultTypeInfo {
+    kind: ResultColumnType
+    max_length: u64
+    wire: ResultWire
+    precision: u8
+    scale: u8
+}
+
+priv struct ResultMetadata {
+    columns: Vec<ResultColumn>
+    wires: Vec<ResultWire>
+}
+
+priv enum PlpRead {
+    Null
+    Data(Vec<u8>)
+}
+
+priv fn result_from_token(e: TokenError) -> ResultError {
+    ResultError { kind: .MalformedToken { cause: e.kind }, at: e.at }
+}
+
+/// Validate decoder limits before touching input.
+pub fn result_check_limits(limits: fang.core.Limits) fails { ResultError } {
+    if limits.max_columns == 0u64 {
+        fail ResultError { kind: .BadColumnLimit { limit: limits.max_columns }, at: 0 }
+    }
+    if limits.max_rows == 0u64 {
+        fail ResultError { kind: .BadRowLimit { limit: limits.max_rows }, at: 0 }
+    }
+    if limits.max_value_bytes == 0u64 {
+        fail ResultError { kind: .BadValueLimit { limit: limits.max_value_bytes }, at: 0 }
+    }
+    if limits.max_response_bytes == 0u64 {
+        fail ResultError { kind: .BadInputLimit { limit: limits.max_response_bytes }, at: 0 }
+    }
+}
+
+/// Decode one complete TDS 7.4/8.0 result token stream from a reassembled
+/// message payload using caller-configurable limits.
+pub fn result_decode(src: [u8], limits: fang.core.Limits) -> ResultBatch fails { ResultError } {
+    result_decode_with_version(src, limits, .Tds74)?
+}
+
+/// Decode a result token stream with an explicit TDS protocol version.
+pub fn result_decode_with_version(
+    src: [u8],
+    limits: fang.core.Limits,
+    version: Version,
+) -> ResultBatch fails { ResultError } {
+    result_check_limits(limits)?
+    if src.len() > limits.max_response_bytes {
+        fail ResultError {
+            kind: .InputTooLarge { bytes: src.len(), limit: limits.max_response_bytes },
+            at: 0,
+        }
+    }
+
+    let batch = ResultBatch {
+        sets: [],
+        done: [],
+        errors: [],
+        info: [],
+        env_changes: [],
+        transaction_descriptor: 0u64,
+        packet_size: .None,
+    }
+    let columns: Vec<ResultColumn> = []
+    let wires: Vec<ResultWire> = []
+    let rows: Vec<ResultRow> = []
+    let has_metadata = false
+    let total_rows: u64 = 0
+    let saw_done = false
+    let final_done = false
+    let at: u64 = 0
+
+    while at < src.len() {
+        if final_done {
+            fail ResultError { kind: .TrailingBytes { bytes: src.len() - at }, at }
+        }
+        let token_at = at
+        let token = result_take_u8(src, mut at)?
+        match token {
+            RESULT_TOKEN_COLMETADATA => {
+                if has_metadata {
+                    result_flush_set(mut batch, mut columns, mut rows)
+                    let _ = std.mem.replace<Vec<ResultWire>>(mut wires, [])
+                }
+                let metadata = result_parse_colmetadata(src, mut at, limits, version)?
+                let ResultMetadata { columns: next_columns, wires: next_wires } = move metadata
+                columns = move next_columns
+                wires = move next_wires
+                has_metadata = true
+            }
+            RESULT_TOKEN_ROW => {
+                if !has_metadata {
+                    fail ResultError { kind: .RowWithoutMetadata, at: token_at }
+                }
+                if total_rows >= limits.max_rows {
+                    fail ResultError {
+                        kind: .TooManyRows { rows: total_rows + 1u64, limit: limits.max_rows },
+                        at: token_at,
+                    }
+                }
+                let values = result_parse_row(src, mut at, wires.view_of(), limits, version)?
+                rows.push(ResultRow { values: move values })
+                total_rows += 1u64
+            }
+            RESULT_TOKEN_NBCROW => {
+                if !has_metadata {
+                    fail ResultError { kind: .RowWithoutMetadata, at: token_at }
+                }
+                if !result_supports_nbcrow(version) {
+                    fail ResultError { kind: .UnsupportedToken { token }, at: token_at }
+                }
+                if total_rows >= limits.max_rows {
+                    fail ResultError {
+                        kind: .TooManyRows { rows: total_rows + 1u64, limit: limits.max_rows },
+                        at: token_at,
+                    }
+                }
+                let values = result_parse_nbc_row(src, mut at, wires.view_of(), limits, version)?
+                rows.push(ResultRow { values: move values })
+                total_rows += 1u64
+            }
+            RESULT_TOKEN_ERROR | RESULT_TOKEN_INFO => {
+                let parsed = try {
+                    decode_message_token(src, mut at, token, version, limits.max_value_bytes)?
+                } catch {
+                    e => fail result_from_token(e),
+                }
+                let (message, next) = parsed
+                at = next
+                if token == RESULT_TOKEN_ERROR {
+                    batch.errors.push(message)
+                } else {
+                    batch.info.push(message)
+                }
+            }
+            RESULT_TOKEN_ENVCHANGE => {
+                let parsed = try {
+                    decode_envchange_token(src, mut token_at, src.len(), limits.max_value_bytes)?
+                } catch {
+                    e => fail result_from_token(e),
+                }
+                let (change, next) = parsed
+                at = next
+                if change.packet_size is .Some(size) {
+                    batch.packet_size = .Some(size)
+                }
+                if change.transaction_descriptor is .Some(desc) {
+                    match change.change_type {
+                        ENV_BEGIN_TRANSACTION => batch.transaction_descriptor = desc,
+                        ENV_COMMIT_TRANSACTION | ENV_ROLLBACK_TRANSACTION => batch.transaction_descriptor = 0u64,
+                        _ => (),
+                    }
+                }
+                batch.env_changes.push(change)
+            }
+            RESULT_TOKEN_DONE | RESULT_TOKEN_DONEPROC | RESULT_TOKEN_DONEINPROC => {
+                if has_metadata {
+                    result_flush_set(mut batch, mut columns, mut rows)
+                    let _ = std.mem.replace<Vec<ResultWire>>(mut wires, [])
+                    has_metadata = false
+                }
+                let kind: ResultDoneKind = match token {
+                    RESULT_TOKEN_DONE => .Done,
+                    RESULT_TOKEN_DONEPROC => .DoneProc,
+                    _ => .DoneInProc,
+                }
+                let done = result_parse_done(src, mut at, version, kind)?
+                let last = !done.status.more
+                batch.done.push(done)
+                saw_done = true
+                if last {
+                    final_done = true
+                }
+            }
+            _ => fail ResultError { kind: .UnsupportedToken { token }, at: token_at },
+        }
+    }
+
+    if !saw_done || !final_done {
+        fail ResultError { kind: .MissingDone, at }
+    }
+    batch
+}
+
+priv fn result_flush_set(
+    mut batch: ResultBatch,
+    mut columns: Vec<ResultColumn>,
+    mut rows: Vec<ResultRow>,
+) {
+    let done_columns: Vec<ResultColumn> = std.mem.replace<Vec<ResultColumn>>(mut columns, [])
+    let done_rows: Vec<ResultRow> = std.mem.replace<Vec<ResultRow>>(mut rows, [])
+    batch.sets.push(ResultSet { columns: done_columns, rows: done_rows })
+}
+
+priv fn result_need(src: [u8], at: u64, count: u64) fails { ResultError } {
+    let left = if at <= src.len() { src.len() - at } else { 0u64 }
+    if count > left {
+        fail ResultError { kind: .Truncated { need: count, left }, at }
+    }
+}
+
+priv fn result_skip(src: [u8], mut at: u64, count: u64) fails { ResultError } {
+    result_need(src, at, count)?
+    at += count
+}
+
+priv fn result_take_u8(src: [u8], mut at: u64) -> u8 fails { ResultError } {
+    result_need(src, at, 1u64)?
+    let value = src[at]
+    at += 1u64
+    value
+}
+
+priv fn result_take_u16_le(src: [u8], mut at: u64) -> u16 fails { ResultError } {
+    result_need(src, at, 2u64)?
+    let value = std.bytes.load_u16_le(src, at)
+    at += 2u64
+    value
+}
+
+priv fn result_user_type_bytes(version: Version) -> u64 {
+    match version {
+        .Tds70 | .Tds71 => 2u64,
+        .Tds72 | .Tds73A | .Tds73B | .Tds74 | .Tds80 => 4u64,
+    }
+}
+
+priv fn result_supports_nbcrow(version: Version) -> bool {
+    match version {
+        .Tds73B | .Tds74 | .Tds80 => true,
+        _ => false,
+    }
+}
+
+priv fn result_supports_date(version: Version) -> bool {
+    match version {
+        .Tds73A | .Tds73B | .Tds74 | .Tds80 => true,
+        _ => false,
+    }
+}
+
+priv fn result_decimal_length(precision: u8) -> u64 {
+    if precision <= 9u8 {
+        5u64
+    } else if precision <= 19u8 {
+        9u64
+    } else if precision <= 28u8 {
+        13u64
+    } else {
+        17u64
+    }
+}
+
+priv fn result_time_bytes(scale: u8) -> Option<u64> {
+    if scale <= 2u8 {
+        .Some(3u64)
+    } else if scale <= 4u8 {
+        .Some(4u64)
+    } else if scale <= 7u8 {
+        .Some(5u64)
+    } else {
+        .None
+    }
+}
+
+priv fn result_parse_colmetadata(
+    src: [u8],
+    mut at: u64,
+    limits: fang.core.Limits,
+    version: Version,
+) -> ResultMetadata fails { ResultError } {
+    let count_at = at
+    let count = result_take_u16_le(src, mut at)?.to_u64()
+    if count == 0xFFFFu64 {
+        fail ResultError { kind: .UnsupportedNoMetadata, at: count_at }
+    }
+    if count > limits.max_columns {
+        fail ResultError { kind: .TooManyColumns { count, limit: limits.max_columns }, at: count_at }
+    }
+    let columns: Vec<ResultColumn> = Vec.with_capacity<ResultColumn>(count)
+    let wires: Vec<ResultWire> = Vec.with_capacity<ResultWire>(count)
+    let i: u64 = 0
+    while i < count {
+        result_skip(src, mut at, result_user_type_bytes(version))?
+        let flags_at = at
+        let flags = result_take_u16_le(src, mut at)?
+        if (version is .Tds74 || version is .Tds80) && (flags & 0x0800u16) != 0u16 {
+            fail ResultError { kind: .UnsupportedEncryption, at: flags_at }
+        }
+        let type_at = at
+        let code = result_take_u8(src, mut at)?
+        let info = result_parse_type_info(src, mut at, code, type_at, version, limits)?
+        let name_chars = result_take_u8(src, mut at)?.to_u64()
+        let name_bytes = name_chars * 2u64
+        if name_bytes > limits.max_value_bytes {
+            fail ResultError {
+                kind: .ValueExceedsLimit { bytes: name_bytes, limit: limits.max_value_bytes },
+                at,
+            }
+        }
+        result_need(src, at, name_bytes)?
+        let name = result_decode_utf16(src, at, name_bytes)?
+        at += name_bytes
+        columns.push(ResultColumn {
+            name,
+            precision: info.precision,
+            scale: info.scale,
+            kind: info.kind,
+            nullable: (flags & 0x0001u16) != 0u16,
+            max_length: info.max_length,
+        })
+        wires.push(info.wire)
+        i += 1u64
+    }
+    ResultMetadata { columns, wires }
+}
+
+priv fn result_parse_type_info(
+    src: [u8],
+    mut at: u64,
+    code: u8,
+    type_at: u64,
+    version: Version,
+    limits: fang.core.Limits,
+) -> ResultTypeInfo fails { ResultError } {
+    match code {
+        0x30 => ResultTypeInfo { kind: .TinyInt, max_length: 1u64, wire: .TinyIntFixed, precision: 0u8, scale: 0u8 }
+        0x34 => ResultTypeInfo { kind: .SmallInt, max_length: 2u64, wire: .SmallIntFixed, precision: 0u8, scale: 0u8 }
+        0x38 => ResultTypeInfo { kind: .Int, max_length: 4u64, wire: .IntFixed, precision: 0u8, scale: 0u8 }
+        0x7F => ResultTypeInfo { kind: .BigInt, max_length: 8u64, wire: .BigIntFixed, precision: 0u8, scale: 0u8 }
+        0x32 => ResultTypeInfo { kind: .Bit, max_length: 1u64, wire: .BitFixed, precision: 0u8, scale: 0u8 }
+        0x3B => ResultTypeInfo { kind: .Real, max_length: 4u64, wire: .RealFixed, precision: 0u8, scale: 0u8 }
+        0x3E => ResultTypeInfo { kind: .Float, max_length: 8u64, wire: .FloatFixed, precision: 0u8, scale: 0u8 }
+        0x3A => ResultTypeInfo { kind: .SmallDateTime, max_length: 4u64, wire: .SmallDateTimeFixed, precision: 0u8, scale: 0u8 }
+        0x3D => ResultTypeInfo { kind: .DateTime, max_length: 8u64, wire: .DateTimeFixed, precision: 0u8, scale: 0u8 }
+        0x3C => ResultTypeInfo { kind: .Money, max_length: 8u64, wire: .MoneyFixed, precision: 0u8, scale: 0u8 }
+        0x7A => ResultTypeInfo { kind: .SmallMoney, max_length: 4u64, wire: .SmallMoneyFixed, precision: 0u8, scale: 0u8 }
+        0x26 => {
+            let len_at = at
+            let max_length = result_take_u8(src, mut at)?.to_u64()
+            if max_length == 1u64 {
+                ResultTypeInfo { kind: .TinyInt, max_length, wire: .TinyIntN, precision: 0u8, scale: 0u8 }
+            } else if max_length == 2u64 {
+                ResultTypeInfo { kind: .SmallInt, max_length, wire: .SmallIntN, precision: 0u8, scale: 0u8 }
+            } else if max_length == 4u64 {
+                ResultTypeInfo { kind: .Int, max_length, wire: .IntN, precision: 0u8, scale: 0u8 }
+            } else if max_length == 8u64 {
+                ResultTypeInfo { kind: .BigInt, max_length, wire: .BigIntN, precision: 0u8, scale: 0u8 }
+            } else {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+        }
+        0x68 => {
+            let len_at = at
+            let max_length = result_take_u8(src, mut at)?.to_u64()
+            if max_length != 1u64 {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+            ResultTypeInfo { kind: .Bit, max_length: 1u64, wire: .BitN, precision: 0u8, scale: 0u8 }
+        }
+        0x6D => {
+            let len_at = at
+            let max_length = result_take_u8(src, mut at)?.to_u64()
+            if max_length == 4u64 {
+                ResultTypeInfo { kind: .Real, max_length, wire: .RealN, precision: 0u8, scale: 0u8 }
+            } else if max_length == 8u64 {
+                ResultTypeInfo { kind: .Float, max_length, wire: .FloatN, precision: 0u8, scale: 0u8 }
+            } else {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+        }
+        0x6E => {
+            let len_at = at
+            let max_length = result_take_u8(src, mut at)?.to_u64()
+            if max_length == 4u64 {
+                ResultTypeInfo { kind: .SmallMoney, max_length, wire: .MoneyN { max_length }, precision: 0u8, scale: 0u8 }
+            } else if max_length == 8u64 {
+                ResultTypeInfo { kind: .Money, max_length, wire: .MoneyN { max_length }, precision: 0u8, scale: 0u8 }
+            } else {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+        }
+        0x6F => {
+            let len_at = at
+            let max_length = result_take_u8(src, mut at)?.to_u64()
+            if max_length == 4u64 {
+                ResultTypeInfo { kind: .SmallDateTime, max_length, wire: .SmallDateTimeN, precision: 0u8, scale: 0u8 }
+            } else if max_length == 8u64 {
+                ResultTypeInfo { kind: .DateTime, max_length, wire: .DateTimeN, precision: 0u8, scale: 0u8 }
+            } else {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+        }
+        0x6A | 0x6C => {
+            let len_at = at
+            let max_length = result_take_u8(src, mut at)?.to_u64()
+            if max_length != 5u64 && max_length != 9u64 && max_length != 13u64 && max_length != 17u64 {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+            let prec_at = at
+            let precision = result_take_u8(src, mut at)?
+            if precision == 0u8 || precision > 38u8 {
+                fail ResultError { kind: .InvalidDecimalPrecision { precision }, at: prec_at }
+            }
+            let scale_at = at
+            let scale = result_take_u8(src, mut at)?
+            if scale > precision {
+                fail ResultError { kind: .InvalidDecimalScale { precision, scale }, at: scale_at }
+            }
+            if result_decimal_length(precision) != max_length {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+            ResultTypeInfo {
+                kind: .Decimal,
+                max_length,
+                wire: .DecimalN { max_length, precision, scale },
+                precision,
+                scale,
+            }
+        }
+        0x24 => {
+            let len_at = at
+            let max_length = result_take_u8(src, mut at)?.to_u64()
+            if max_length != 0u64 && max_length != 16u64 {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+            ResultTypeInfo {
+                kind: .UniqueIdentifier,
+                max_length,
+                wire: .UniqueIdentifier { max_length },
+                precision: 0u8,
+                scale: 0u8,
+            }
+        }
+        0x28 => {
+            if !result_supports_date(version) {
+                fail ResultError { kind: .UnsupportedType { code }, at: type_at }
+            }
+            ResultTypeInfo { kind: .Date, max_length: 3u64, wire: .Date, precision: 0u8, scale: 0u8 }
+        }
+        0x29 | 0x2A | 0x2B => {
+            if !result_supports_date(version) {
+                fail ResultError { kind: .UnsupportedType { code }, at: type_at }
+            }
+            let scale_at = at
+            let scale = result_take_u8(src, mut at)?
+            let time_len = match result_time_bytes(scale) {
+                .Some(v) => v,
+                .None => fail ResultError { kind: .InvalidTimeScale { scale }, at: scale_at },
+            }
+            if code == 0x29u8 {
+                ResultTypeInfo {
+                    kind: .Time,
+                    max_length: time_len,
+                    wire: .Time { scale, max_length: time_len },
+                    precision: 0u8,
+                    scale,
+                }
+            } else if code == 0x2Au8 {
+                ResultTypeInfo {
+                    kind: .DateTime2,
+                    max_length: time_len + 3u64,
+                    wire: .DateTime2 { scale, max_length: time_len + 3u64 },
+                    precision: 0u8,
+                    scale,
+                }
+            } else {
+                ResultTypeInfo {
+                    kind: .DateTimeOffset,
+                    max_length: time_len + 5u64,
+                    wire: .DateTimeOffset { scale, max_length: time_len + 5u64 },
+                    precision: 0u8,
+                    scale,
+                }
+            }
+        }
+        0xA7 | 0xAF => {
+            let len_at = at
+            let max_length = result_take_u16_le(src, mut at)?.to_u64()
+            let plp = max_length == 0xFFFFu64
+            if !plp && (max_length == 0u64 || max_length > 0xFFFEu64) {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+            result_need(src, at, 5u64)?
+            let collation = std.bytes.load_u32_le(src, at).to_u64()
+            at += 5u64
+            let utf8 = (collation & 0x0400_0000u64) != 0u64
+            if code == 0xA7u8 {
+                ResultTypeInfo {
+                    kind: .VarChar,
+                    max_length,
+                    wire: .VarChar { max_length, utf8, plp },
+                    precision: 0u8,
+                    scale: 0u8,
+                }
+            } else {
+                ResultTypeInfo {
+                    kind: .Char,
+                    max_length,
+                    wire: .Char { max_length, utf8, plp },
+                    precision: 0u8,
+                    scale: 0u8,
+                }
+            }
+        }
+        0xE7 | 0xEF => {
+            let len_at = at
+            let max_length = result_take_u16_le(src, mut at)?.to_u64()
+            let plp = max_length == 0xFFFFu64
+            if !plp && (max_length == 0u64 || max_length > 0xFFFEu64 || max_length % 2u64 != 0u64) {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+            result_skip(src, mut at, 5u64)?
+            if code == 0xE7u8 {
+                ResultTypeInfo {
+                    kind: .NVarChar,
+                    max_length,
+                    wire: .NVarChar { max_length, plp },
+                    precision: 0u8,
+                    scale: 0u8,
+                }
+            } else {
+                ResultTypeInfo {
+                    kind: .NChar,
+                    max_length,
+                    wire: .NChar { max_length, plp },
+                    precision: 0u8,
+                    scale: 0u8,
+                }
+            }
+        }
+        0xA5 | 0xAD => {
+            let len_at = at
+            let max_length = result_take_u16_le(src, mut at)?.to_u64()
+            let plp = max_length == 0xFFFFu64
+            if !plp && (max_length == 0u64 || max_length > 0xFFFEu64) {
+                fail ResultError { kind: .UnsupportedLength { code, length: max_length }, at: len_at }
+            }
+            if code == 0xA5u8 {
+                ResultTypeInfo {
+                    kind: .VarBinary,
+                    max_length,
+                    wire: .VarBinary { max_length, plp },
+                    precision: 0u8,
+                    scale: 0u8,
+                }
+            } else {
+                ResultTypeInfo {
+                    kind: .Binary,
+                    max_length,
+                    wire: .Binary { max_length, plp },
+                    precision: 0u8,
+                    scale: 0u8,
+                }
+            }
+        }
+        _ => fail ResultError { kind: .UnsupportedType { code }, at: type_at },
+    }
+}
+
+priv fn result_parse_row(
+    src: [u8],
+    mut at: u64,
+    wires: [ResultWire],
+    limits: fang.core.Limits,
+    version: Version,
+) -> Vec<fang.core.Value> fails { ResultError } {
+    let values: Vec<fang.core.Value> = Vec.with_capacity<fang.core.Value>(wires.len())
+    let i: u64 = 0
+    while i < wires.len() {
+        let value = result_read_value(src, mut at, wires[i], limits, version)?
+        values.push(move value)
+        i += 1u64
+    }
+    values
+}
+
+priv fn result_parse_nbc_row(
+    src: [u8],
+    mut at: u64,
+    wires: [ResultWire],
+    limits: fang.core.Limits,
+    version: Version,
+) -> Vec<fang.core.Value> fails { ResultError } {
+    let count = wires.len()
+    let bitmap_len = (count + 7u64) / 8u64
+    result_need(src, at, bitmap_len)?
+    let bitmap_at = at
+    at += bitmap_len
+    let values: Vec<fang.core.Value> = Vec.with_capacity<fang.core.Value>(count)
+    let i: u64 = 0
+    while i < count {
+        let byte = src[bitmap_at + i / 8u64]
+        let bit = (i % 8u64).to_u8()
+        let is_null = ((byte >> bit) & 1u8) != 0u8
+        if is_null {
+            values.push(fang.core.Value.Null)
+        } else {
+            let value_at = at
+            let value = result_read_value(src, mut at, wires[i], limits, version)?
+            if value is .Null {
+                fail ResultError { kind: .NullMarkerInNbcRow { column: i }, at: value_at }
+            }
+            values.push(move value)
+        }
+        i += 1u64
+    }
+    values
+}
+
+priv fn result_read_plp(
+    src: [u8],
+    mut at: u64,
+    limits: fang.core.Limits,
+) -> PlpRead fails { ResultError } {
+    let len_at = at
+    result_need(src, at, 8u64)?
+    let declared = std.bytes.load_u64_le(src, at)
+    at += 8u64
+    if declared == std.u64.MAX {
+        return PlpRead.Null
+    }
+    let known = declared != (std.u64.MAX - 1u64)
+    if known && declared > limits.max_value_bytes {
+        fail ResultError {
+            kind: .ValueExceedsLimit { bytes: declared, limit: limits.max_value_bytes },
+            at: len_at,
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let total: u64 = 0
+    while true {
+        let chunk_at = at
+        result_need(src, at, 4u64)?
+        let chunk_len = std.bytes.load_u32_le(src, at).to_u64()
+        at += 4u64
+        if chunk_len == 0u64 {
+            break
+        }
+        let exceeds = chunk_len > limits.max_value_bytes
+        if !exceeds {
+            if total > limits.max_value_bytes - chunk_len {
+                exceeds = true
+            }
+        }
+        if exceeds {
+            let sum = if total > std.u64.MAX - chunk_len { std.u64.MAX } else { total + chunk_len }
+            fail ResultError {
+                kind: .ValueExceedsLimit { bytes: sum, limit: limits.max_value_bytes },
+                at: chunk_at,
+            }
+        }
+        let next_total = total + chunk_len
+        if known && next_total > declared {
+            fail ResultError {
+                kind: .PlpLengthMismatch { expected: declared, got: next_total },
+                at: chunk_at,
+            }
+        }
+        result_need(src, at, chunk_len)?
+        out.push_bytes(src[at..at + chunk_len])
+        at += chunk_len
+        total = next_total
+    }
+    if known && total != declared {
+        fail ResultError {
+            kind: .PlpLengthMismatch { expected: declared, got: total },
+            at: len_at,
+        }
+    }
+    PlpRead.Data(std.bytes.Bytes.into_vec(out))
+}
+
+priv fn result_read_value(
+    src: [u8],
+    mut at: u64,
+    wire: ResultWire,
+    limits: fang.core.Limits,
+    version: Version,
+) -> fang.core.Value fails { ResultError } {
+    match wire {
+        .TinyIntFixed => {
+            let value = result_take_u8(src, mut at)?
+            fang.core.Value.I64(value.to_i64())
+        }
+        .SmallIntFixed => {
+            result_need(src, at, 2u64)?
+            let value = std.bytes.load_i16_le(src, at).to_i64()
+            at += 2u64
+            fang.core.Value.I64(value)
+        }
+        .IntFixed => {
+            result_need(src, at, 4u64)?
+            let value = std.bytes.load_i32_le(src, at).to_i64()
+            at += 4u64
+            fang.core.Value.I64(value)
+        }
+        .BigIntFixed => {
+            result_need(src, at, 8u64)?
+            let value = std.bytes.load_i64_le(src, at)
+            at += 8u64
+            fang.core.Value.I64(value)
+        }
+        .BitFixed => {
+            let byte_at = at
+            let value = result_take_u8(src, mut at)?
+            result_bit_value(value, byte_at)?
+        }
+        .RealFixed => {
+            result_need(src, at, 4u64)?
+            let bits = std.bytes.load_u32_le(src, at)
+            at += 4u64
+            let f = std.f32.from_bits(bits)
+            fang.core.Value.F64(f.to_f64())
+        }
+        .FloatFixed => {
+            result_need(src, at, 8u64)?
+            let bits = std.bytes.load_u64_le(src, at)
+            at += 8u64
+            fang.core.Value.F64(std.f64.from_bits(bits))
+        }
+        .SmallDateTimeFixed => {
+            result_need(src, at, 4u64)?
+            let days = std.bytes.load_u16_le(src, at).to_u64()
+            let mins = std.bytes.load_u16_le(src, at + 2u64).to_u64()
+            at += 4u64
+            let text = result_format_smalldatetime(days, mins, at - 4u64)?
+            fang.core.Value.Timestamp(move text)
+        }
+        .DateTimeFixed => {
+            result_need(src, at, 8u64)?
+            let days = std.bytes.load_i32_le(src, at)
+            let ticks = std.bytes.load_u32_le(src, at + 4u64)
+            at += 8u64
+            let text = result_format_datetime(days, ticks, at - 8u64)?
+            fang.core.Value.Timestamp(move text)
+        }
+        .MoneyFixed => {
+            result_need(src, at, 8u64)?
+            let low = std.bytes.load_u32_le(src, at + 4u64).to_u64()
+            let high = std.bytes.load_u32_le(src, at).to_u64()
+            let raw = low | (high << 32u64)
+            at += 8u64
+            let text = result_format_money_i64(result_raw_to_i64(raw))
+            fang.core.Value.Decimal(move text)
+        }
+        .SmallMoneyFixed => {
+            result_need(src, at, 4u64)?
+            let raw = std.bytes.load_i32_le(src, at)
+            at += 4u64
+            let text = result_format_money_i64(raw.to_i64())
+            fang.core.Value.Decimal(move text)
+        }
+        .TinyIntN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 1u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 1u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 1u64)?
+            let value = result_take_u8(src, mut at)?
+            fang.core.Value.I64(value.to_i64())
+        }
+        .SmallIntN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 2u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 2u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 2u64)?
+            let value = std.bytes.load_i16_le(src, at).to_i64()
+            at += 2u64
+            fang.core.Value.I64(value)
+        }
+        .IntN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 4u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 4u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 4u64)?
+            let value = std.bytes.load_i32_le(src, at).to_i64()
+            at += 4u64
+            fang.core.Value.I64(value)
+        }
+        .BigIntN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 8u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 8u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 8u64)?
+            let value = std.bytes.load_i64_le(src, at)
+            at += 8u64
+            fang.core.Value.I64(value)
+        }
+        .BitN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 1u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 1u64, got: length }, at: len_at }
+            }
+            let byte_at = at
+            let value = result_take_u8(src, mut at)?
+            result_bit_value(value, byte_at)?
+        }
+        .RealN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 4u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 4u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 4u64)?
+            let bits = std.bytes.load_u32_le(src, at)
+            at += 4u64
+            fang.core.Value.F64(std.f32.from_bits(bits).to_f64())
+        }
+        .FloatN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 8u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 8u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 8u64)?
+            let bits = std.bytes.load_u64_le(src, at)
+            at += 8u64
+            fang.core.Value.F64(std.f64.from_bits(bits))
+        }
+        .SmallDateTimeN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 4u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 4u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 4u64)?
+            let days = std.bytes.load_u16_le(src, at).to_u64()
+            let mins = std.bytes.load_u16_le(src, at + 2u64).to_u64()
+            at += 4u64
+            let text = result_format_smalldatetime(days, mins, at - 4u64)?
+            fang.core.Value.Timestamp(move text)
+        }
+        .DateTimeN => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 8u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 8u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 8u64)?
+            let days = std.bytes.load_i32_le(src, at)
+            let ticks = std.bytes.load_u32_le(src, at + 4u64)
+            at += 8u64
+            let text = result_format_datetime(days, ticks, at - 8u64)?
+            fang.core.Value.Timestamp(move text)
+        }
+        .MoneyN { max_length } => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != max_length {
+                fail ResultError { kind: .ValueLengthMismatch { expected: max_length, got: length }, at: len_at }
+            }
+            result_need(src, at, length)?
+            if length == 4u64 {
+                let raw = std.bytes.load_i32_le(src, at)
+                at += 4u64
+                let text = result_format_money_i64(raw.to_i64())
+                fang.core.Value.Decimal(move text)
+            } else {
+                let low = std.bytes.load_u32_le(src, at + 4u64).to_u64()
+                let high = std.bytes.load_u32_le(src, at).to_u64()
+                let raw = low | (high << 32u64)
+                at += 8u64
+                let text = result_format_money_i64(result_raw_to_i64(raw))
+                fang.core.Value.Decimal(move text)
+            }
+        }
+        .Date => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 3u64 {
+                fail ResultError { kind: .ValueLengthMismatch { expected: 3u64, got: length }, at: len_at }
+            }
+            result_need(src, at, 3u64)?
+            let data_at = at
+            let days = src[at].to_u64()
+                + src[at + 1u64].to_u64() * 256u64
+                + src[at + 2u64].to_u64() * 65_536u64
+            at += 3u64
+            let text = result_format_date(days, data_at)?
+            fang.core.Value.Date(move text)
+        }
+        .Time { scale, max_length } => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != max_length {
+                fail ResultError { kind: .ValueLengthMismatch { expected: max_length, got: length }, at: len_at }
+            }
+            result_need(src, at, length)?
+            let data_at = at
+            let ticks = result_load_unsigned_le(src, at, length)
+            at += length
+            let text = result_format_time(ticks, scale, data_at)?
+            fang.core.Value.Str(move text)
+        }
+        .DateTime2 { scale, max_length } => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != max_length {
+                fail ResultError { kind: .ValueLengthMismatch { expected: max_length, got: length }, at: len_at }
+            }
+            result_need(src, at, length)?
+            let data_at = at
+            let time_len = match result_time_bytes(scale) {
+                .Some(v) => v,
+                .None => fail ResultError { kind: .InvalidTimeScale { scale }, at: data_at },
+            }
+            let ticks = result_load_unsigned_le(src, at, time_len)
+            let days = src[at + time_len].to_u64()
+                + src[at + time_len + 1u64].to_u64() * 256u64
+                + src[at + time_len + 2u64].to_u64() * 65_536u64
+            at += length
+            let text = result_format_datetime2(days, ticks, scale, data_at)?
+            fang.core.Value.Timestamp(move text)
+        }
+        .DateTimeOffset { scale, max_length } => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != max_length {
+                fail ResultError { kind: .ValueLengthMismatch { expected: max_length, got: length }, at: len_at }
+            }
+            result_need(src, at, length)?
+            let data_at = at
+            let time_len = match result_time_bytes(scale) {
+                .Some(v) => v,
+                .None => fail ResultError { kind: .InvalidTimeScale { scale }, at: data_at },
+            }
+            let ticks = result_load_unsigned_le(src, at, time_len)
+            let days = src[at + time_len].to_u64()
+                + src[at + time_len + 1u64].to_u64() * 256u64
+                + src[at + time_len + 2u64].to_u64() * 65_536u64
+            let offset_min = std.bytes.load_i16_le(src, at + time_len + 3u64).to_i64()
+            at += length
+            let text = result_format_datetimeoffset(days, ticks, scale, offset_min, data_at)?
+            fang.core.Value.Timestamp(move text)
+        }
+        .DecimalN { max_length, precision, scale } => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != max_length {
+                fail ResultError { kind: .ValueLengthMismatch { expected: max_length, got: length }, at: len_at }
+            }
+            result_need(src, at, length)?
+            let data_at = at
+            let sign = src[at]
+            if sign > 1u8 {
+                fail ResultError { kind: .InvalidDecimalSign { sign }, at: data_at }
+            }
+            let negative = sign == 0u8
+            at += 1u64
+            let text = result_format_decimal(src, data_at, length, precision, scale, negative)?
+            at += length - 1u64
+            fang.core.Value.Decimal(move text)
+        }
+        .VarChar { max_length, utf8, plp } => {
+            if plp {
+                match result_read_plp(src, mut at, limits)? {
+                    .Null => fang.core.Value.Null,
+                    .Data(bytes) => {
+                        let text = result_decode_varchar(bytes.view_of(), 0u64, bytes.len(), utf8)?
+                        fang.core.Value.Str(move text)
+                    }
+                }
+            } else {
+                let len_at = at
+                let length = result_take_u16_le(src, mut at)?.to_u64()
+                if length == 0xFFFFu64 { return fang.core.Value.Null }
+                if length > limits.max_value_bytes {
+                    fail ResultError {
+                        kind: .ValueExceedsLimit { bytes: length, limit: limits.max_value_bytes },
+                        at: len_at,
+                    }
+                }
+                if length > max_length {
+                    fail ResultError {
+                        kind: .ValueExceedsColumn { bytes: length, max: max_length },
+                        at: len_at,
+                    }
+                }
+                result_need(src, at, length)?
+                let text = result_decode_varchar(src, at, length, utf8)?
+                at += length
+                fang.core.Value.Str(move text)
+            }
+        }
+        .Char { max_length, utf8, plp } => {
+            if plp {
+                match result_read_plp(src, mut at, limits)? {
+                    .Null => fang.core.Value.Null,
+                    .Data(bytes) => {
+                        let text = result_decode_varchar(bytes.view_of(), 0u64, bytes.len(), utf8)?
+                        fang.core.Value.Str(move text)
+                    }
+                }
+            } else {
+                let len_at = at
+                let length = result_take_u16_le(src, mut at)?.to_u64()
+                if length == 0xFFFFu64 { return fang.core.Value.Null }
+                if length > limits.max_value_bytes {
+                    fail ResultError {
+                        kind: .ValueExceedsLimit { bytes: length, limit: limits.max_value_bytes },
+                        at: len_at,
+                    }
+                }
+                if length > max_length {
+                    fail ResultError {
+                        kind: .ValueExceedsColumn { bytes: length, max: max_length },
+                        at: len_at,
+                    }
+                }
+                result_need(src, at, length)?
+                let text = result_decode_varchar(src, at, length, utf8)?
+                at += length
+                fang.core.Value.Str(move text)
+            }
+        }
+        .NVarChar { max_length, plp } => {
+            if plp {
+                match result_read_plp(src, mut at, limits)? {
+                    .Null => fang.core.Value.Null,
+                    .Data(bytes) => {
+                        let text = result_decode_utf16(bytes.view_of(), 0u64, bytes.len())?
+                        fang.core.Value.Str(move text)
+                    }
+                }
+            } else {
+                let len_at = at
+                let length = result_take_u16_le(src, mut at)?.to_u64()
+                if length == 0xFFFFu64 { return fang.core.Value.Null }
+                if length % 2u64 != 0u64 {
+                    fail ResultError { kind: .InvalidValueLength { code: 0xE7u8, length }, at: len_at }
+                }
+                if length > limits.max_value_bytes {
+                    fail ResultError {
+                        kind: .ValueExceedsLimit { bytes: length, limit: limits.max_value_bytes },
+                        at: len_at,
+                    }
+                }
+                if length > max_length {
+                    fail ResultError {
+                        kind: .ValueExceedsColumn { bytes: length, max: max_length },
+                        at: len_at,
+                    }
+                }
+                result_need(src, at, length)?
+                let text = result_decode_utf16(src, at, length)?
+                at += length
+                fang.core.Value.Str(move text)
+            }
+        }
+        .NChar { max_length, plp } => {
+            if plp {
+                match result_read_plp(src, mut at, limits)? {
+                    .Null => fang.core.Value.Null,
+                    .Data(bytes) => {
+                        let text = result_decode_utf16(bytes.view_of(), 0u64, bytes.len())?
+                        fang.core.Value.Str(move text)
+                    }
+                }
+            } else {
+                let len_at = at
+                let length = result_take_u16_le(src, mut at)?.to_u64()
+                if length == 0xFFFFu64 { return fang.core.Value.Null }
+                if length % 2u64 != 0u64 {
+                    fail ResultError { kind: .InvalidValueLength { code: 0xEFu8, length }, at: len_at }
+                }
+                if length > limits.max_value_bytes {
+                    fail ResultError {
+                        kind: .ValueExceedsLimit { bytes: length, limit: limits.max_value_bytes },
+                        at: len_at,
+                    }
+                }
+                if length > max_length {
+                    fail ResultError {
+                        kind: .ValueExceedsColumn { bytes: length, max: max_length },
+                        at: len_at,
+                    }
+                }
+                result_need(src, at, length)?
+                let text = result_decode_utf16(src, at, length)?
+                at += length
+                fang.core.Value.Str(move text)
+            }
+        }
+        .VarBinary { max_length, plp } => {
+            if plp {
+                match result_read_plp(src, mut at, limits)? {
+                    .Null => fang.core.Value.Null,
+                    .Data(bytes) => fang.core.Value.Bytes(move bytes),
+                }
+            } else {
+                let len_at = at
+                let length = result_take_u16_le(src, mut at)?.to_u64()
+                if length == 0xFFFFu64 { return fang.core.Value.Null }
+                if length > limits.max_value_bytes {
+                    fail ResultError {
+                        kind: .ValueExceedsLimit { bytes: length, limit: limits.max_value_bytes },
+                        at: len_at,
+                    }
+                }
+                if length > max_length {
+                    fail ResultError {
+                        kind: .ValueExceedsColumn { bytes: length, max: max_length },
+                        at: len_at,
+                    }
+                }
+                result_need(src, at, length)?
+                let out = std.bytes.Bytes.with_capacity(length)
+                out.push_bytes(src[at..at + length])
+                at += length
+                fang.core.Value.Bytes(std.bytes.Bytes.into_vec(out))
+            }
+        }
+        .Binary { max_length, plp } => {
+            if plp {
+                match result_read_plp(src, mut at, limits)? {
+                    .Null => fang.core.Value.Null,
+                    .Data(bytes) => fang.core.Value.Bytes(move bytes),
+                }
+            } else {
+                let len_at = at
+                let length = result_take_u16_le(src, mut at)?.to_u64()
+                if length == 0xFFFFu64 { return fang.core.Value.Null }
+                if length > limits.max_value_bytes {
+                    fail ResultError {
+                        kind: .ValueExceedsLimit { bytes: length, limit: limits.max_value_bytes },
+                        at: len_at,
+                    }
+                }
+                if length > max_length {
+                    fail ResultError {
+                        kind: .ValueExceedsColumn { bytes: length, max: max_length },
+                        at: len_at,
+                    }
+                }
+                result_need(src, at, length)?
+                let out = std.bytes.Bytes.with_capacity(length)
+                out.push_bytes(src[at..at + length])
+                at += length
+                fang.core.Value.Bytes(std.bytes.Bytes.into_vec(out))
+            }
+        }
+        .UniqueIdentifier { max_length } => {
+            let len_at = at
+            let length = result_take_u8(src, mut at)?.to_u64()
+            if length == 0u64 { return fang.core.Value.Null }
+            if length != 16u64 {
+                fail ResultError { kind: .InvalidGuidLength { length }, at: len_at }
+            }
+            if length > max_length {
+                fail ResultError {
+                    kind: .ValueExceedsColumn { bytes: length, max: max_length },
+                    at: len_at,
+                }
+            }
+            result_need(src, at, 16u64)?
+            let text = result_format_guid(src, at)
+            at += 16u64
+            fang.core.Value.Str(move text)
+        }
+    }
+}
+
+priv fn result_raw_to_i64(raw: u64) -> i64 {
+    if (raw & 0x8000_0000_0000_0000u64) != 0u64 {
+        (raw & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64() - 9_223_372_036_854_775_807i64 - 1i64
+    } else {
+        raw.to_i64()
+    }
+}
+
+priv fn result_load_unsigned_le(src: [u8], at: u64, len: u64) -> u64 {
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        value |= src[at + i].to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    value
+}
+
+priv fn result_bit_value(value: u8, at: u64) -> fang.core.Value fails { ResultError } {
+    if value == 0u8 {
+        fang.core.Value.Bool(false)
+    } else if value == 1u8 {
+        fang.core.Value.Bool(true)
+    } else {
+        fail ResultError { kind: .InvalidBitValue { value }, at }
+    }
+}
+
+priv fn result_push_digits(mut b: std.text.Builder, value: u64, width: u64) {
+    let divisor: u64 = 1u64
+    let remaining = width
+    while remaining > 1u64 {
+        divisor *= 10u64
+        remaining -= 1u64
+    }
+    let v = value
+    while true {
+        let digit = (v / divisor) % 10u64
+        b.push_byte((48u64 + digit).to_u8())
+        if divisor == 1u64 {
+            break
+        }
+        divisor /= 10u64
+    }
+}
+
+priv fn result_format_date(days: u64, data_at: u64) -> str fails { ResultError } {
+    if days > 3_652_058u64 {
+        fail ResultError { kind: .InvalidDateRange { days }, at: data_at }
+    }
+    let n = days
+    let year: u64 = 1u64
+    let c400 = n / 146_097u64
+    n %= 146_097u64
+    year += c400 * 400u64
+    let c100 = n / 36_524u64
+    let c100n = if c100 == 4u64 { 3u64 } else { c100 }
+    n -= c100n * 36_524u64
+    year += c100n * 100u64
+    let c4 = n / 1_461u64
+    n %= 1_461u64
+    year += c4 * 4u64
+    let c1 = n / 365u64
+    let c1n = if c1 == 4u64 { 3u64 } else { c1 }
+    n -= c1n * 365u64
+    year += c1n
+    let leap = (year % 4u64 == 0u64)
+        && ((year % 100u64 != 0u64) || (year % 400u64 == 0u64))
+    let month_lengths = [
+        31u64, 28u64, 31u64, 30u64, 31u64, 30u64,
+        31u64, 31u64, 30u64, 31u64, 30u64, 31u64,
+    ]
+    let remaining = n
+    let month: u64 = 1u64
+    let day: u64 = n + 1u64
+    let mi: u64 = 0u64
+    while mi < 12u64 {
+        let mlen = if mi == 1u64 && leap { 29u64 } else { month_lengths[mi] }
+        if remaining < mlen {
+            month = mi + 1u64
+            day = remaining + 1u64
+            break
+        }
+        remaining -= mlen
+        mi += 1u64
+    }
+    let out = std.text.Builder.with_capacity(10u64)
+    result_push_digits(mut out, year, 4u64)
+    out.push_byte(45u8)
+    result_push_digits(mut out, month, 2u64)
+    out.push_byte(45u8)
+    result_push_digits(mut out, day, 2u64)
+    out.finish()
+}
+
+priv fn result_push_time_hms(mut out: std.text.Builder, secs: u64) {
+    let hour = secs / 3600u64
+    let minute = (secs % 3600u64) / 60u64
+    let second = secs % 60u64
+    result_push_digits(mut out, hour, 2u64)
+    out.push_byte(58u8)
+    result_push_digits(mut out, minute, 2u64)
+    out.push_byte(58u8)
+    result_push_digits(mut out, second, 2u64)
+}
+
+priv fn result_pow10(exp: u8) -> u64 {
+    let v: u64 = 1u64
+    let i: u8 = 0u8
+    while i < exp {
+        v *= 10u64
+        i += 1u8
+    }
+    v
+}
+
+priv fn result_decode_time_ticks(ticks: u64, scale: u8, at: u64) -> (u64, u64) fails { ResultError } {
+    let pow = result_pow10(scale)
+    let secs = ticks / pow
+    let frac = ticks % pow
+    if secs >= 86_400u64 {
+        fail ResultError { kind: .InvalidTimeRange { ticks }, at }
+    }
+    (secs, frac)
+}
+
+priv fn result_append_fraction(mut out: std.text.Builder, frac: u64, scale: u8) {
+    if scale == 0u8 { return }
+    out.push_byte(46u8)
+    let divisor = result_pow10(scale - 1u8)
+    let digits = scale.to_u64()
+    let i: u64 = 0
+    let d = divisor
+    while i < digits {
+        let digit = (frac / d) % 10u64
+        out.push_byte((48u64 + digit).to_u8())
+        if d > 1u64 { d /= 10u64 }
+        i += 1u64
+    }
+}
+
+priv fn result_format_time(ticks: u64, scale: u8, data_at: u64) -> str fails { ResultError } {
+    let (secs, frac) = result_decode_time_ticks(ticks, scale, data_at)?
+    let out = std.text.Builder.with_capacity(16u64)
+    result_push_time_hms(mut out, secs)
+    result_append_fraction(mut out, frac, scale)
+    out.finish()
+}
+
+priv fn result_format_datetime2(days: u64, ticks: u64, scale: u8, data_at: u64) -> str fails { ResultError } {
+    let date = result_format_date(days, data_at)?
+    let (secs, frac) = result_decode_time_ticks(ticks, scale, data_at)?
+    let out = std.text.Builder.with_capacity(32u64)
+    out.push_str(date)
+    out.push_byte(32u8)
+    result_push_time_hms(mut out, secs)
+    result_append_fraction(mut out, frac, scale)
+    out.finish()
+}
+
+priv fn result_format_datetimeoffset(
+    days: u64,
+    ticks: u64,
+    scale: u8,
+    offset_min: i64,
+    data_at: u64,
+) -> str fails { ResultError } {
+    let (secs, frac) = result_decode_time_ticks(ticks, scale, data_at)?
+    let total_secs_i = days.to_i64() * 86_400i64 + secs.to_i64() + offset_min * 60i64
+    if total_secs_i < 0i64 {
+        fail ResultError { kind: .InvalidDateRange { days }, at: data_at }
+    }
+    let total_secs = total_secs_i.to_u64()
+    let adj_days = total_secs / 86_400u64
+    let adj_secs = total_secs % 86_400u64
+    let date = result_format_date(adj_days, data_at)?
+    let out = std.text.Builder.with_capacity(40u64)
+    out.push_str(date)
+    out.push_byte(32u8)
+    result_push_time_hms(mut out, adj_secs)
+    result_append_fraction(mut out, frac, scale)
+    let sign = if offset_min < 0i64 { 45u8 } else { 43u8 }
+    out.push_byte(sign)
+    let abs_min = if offset_min < 0i64 { (0i64 - offset_min).to_u64() } else { offset_min.to_u64() }
+    result_push_digits(mut out, abs_min / 60u64, 2u64)
+    out.push_byte(58u8)
+    result_push_digits(mut out, abs_min % 60u64, 2u64)
+    out.finish()
+}
+
+priv fn result_format_smalldatetime(days: u64, mins: u64, data_at: u64) -> str fails { ResultError } {
+    if mins >= 1440u64 {
+        fail ResultError { kind: .InvalidTimeRange { ticks: mins }, at: data_at }
+    }
+    let date = result_format_date(days + 693_595u64, data_at)?
+    let out = std.text.Builder.with_capacity(24u64)
+    out.push_str(date)
+    out.push_byte(32u8)
+    result_push_digits(mut out, mins / 60u64, 2u64)
+    out.push_byte(58u8)
+    result_push_digits(mut out, mins % 60u64, 2u64)
+    out.push_byte(58u8)
+    out.push_str("00")
+    out.finish()
+}
+
+priv fn result_format_datetime(days: i32, ticks: u32, data_at: u64) -> str fails { ResultError } {
+    let ticks_u = ticks.to_u64()
+    if ticks_u >= 25_920_000u64 {
+        fail ResultError { kind: .InvalidTimeRange { ticks: ticks_u }, at: data_at }
+    }
+    let adjusted = days.to_i64() + 693_595i64
+    if adjusted < 0i64 {
+        fail ResultError { kind: .InvalidDateRange { days: 0u64 }, at: data_at }
+    }
+    let date = result_format_date(adjusted.to_u64(), data_at)?
+    let secs = ticks_u / 300u64
+    let sub = ticks_u % 300u64
+    let ms = (sub * 1000u64 + 150u64) / 300u64
+    let out = std.text.Builder.with_capacity(28u64)
+    out.push_str(date)
+    out.push_byte(32u8)
+    result_push_time_hms(mut out, secs)
+    out.push_byte(46u8)
+    result_push_digits(mut out, ms, 3u64)
+    out.finish()
+}
+
+priv fn result_format_money_i64(raw: i64) -> str {
+    let negative = raw < 0i64
+    let mag: u64 = if raw < 0i64 { 0u64 - raw.to_u64() } else { raw.to_u64() }
+    // raw is whole units * 10000; scale 4 decimals.
+    let int_part = mag / 10_000u64
+    let frac = mag % 10_000u64
+    let out = std.text.Builder.with_capacity(24u64)
+    if negative && mag != 0u64 {
+        out.push_byte(45u8)
+    }
+    let s = std.text.show(int_part)
+    out.push_str(s)
+    out.push_byte(46u8)
+    result_push_digits(mut out, frac, 4u64)
+    out.finish()
+}
+
+priv fn result_format_guid(src: [u8], at: u64) -> str {
+    let out = std.text.Builder.with_capacity(36u64)
+    let a = std.bytes.load_u32_le(src, at)
+    let b = std.bytes.load_u16_le(src, at + 4u64)
+    let c = std.bytes.load_u16_le(src, at + 6u64)
+    result_push_hex32(mut out, a)
+    out.push_byte(45u8)
+    result_push_hex16(mut out, b)
+    out.push_byte(45u8)
+    result_push_hex16(mut out, c)
+    out.push_byte(45u8)
+    result_push_hex_byte(mut out, src[at + 8u64])
+    result_push_hex_byte(mut out, src[at + 9u64])
+    out.push_byte(45u8)
+    let i: u64 = 10u64
+    while i < 16u64 {
+        result_push_hex_byte(mut out, src[at + i])
+        i += 1u64
+    }
+    out.finish()
+}
+
+priv fn result_push_hex_byte(mut out: std.text.Builder, b: u8) {
+    let hi = (b >> 4u8) & 0x0Fu8
+    let lo = b & 0x0Fu8
+    out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+}
+
+priv fn result_push_hex16(mut out: std.text.Builder, v: u16) {
+    result_push_hex_byte(mut out, ((v >> 8u16) & 0xFFu16).to_u8())
+    result_push_hex_byte(mut out, (v & 0xFFu16).to_u8())
+}
+
+priv fn result_push_hex32(mut out: std.text.Builder, v: u32) {
+    result_push_hex16(mut out, ((v >> 16u32) & 0xFFFFu32).to_u16())
+    result_push_hex16(mut out, (v & 0xFFFFu32).to_u16())
+}
+
+priv fn result_format_decimal(
+    src: [u8],
+    data_at: u64,
+    length: u64,
+    precision: u8,
+    scale: u8,
+    negative: bool,
+) -> str fails { ResultError } {
+    let nbytes = length - 1u64
+    let work = Vec.with_capacity<u8>(nbytes)
+    let k = nbytes
+    while k > 0u64 {
+        k -= 1u64
+        work.push(src[data_at + 1u64 + k])
+    }
+    let nonzero_mag = false
+    let p: u64 = 0u64
+    while p < work.len() {
+        if work[p] != 0u8 {
+            nonzero_mag = true
+        }
+        p += 1u64
+    }
+    let digits = Vec.with_capacity<u8>(39u64)
+    if !nonzero_mag {
+        digits.push(0u8)
+    } else {
+        let more = true
+        while more {
+            let remainder: u64 = 0u64
+            let i: u64 = 0u64
+            while i < work.len() {
+                let cur = remainder * 256u64 + work[i].to_u64()
+                work[i] = (cur / 10u64).to_u8()
+                remainder = cur % 10u64
+                i += 1u64
+            }
+            digits.push(remainder.to_u8())
+            let any = false
+            let j: u64 = 0u64
+            while j < work.len() {
+                if work[j] != 0u8 {
+                    any = true
+                }
+                j += 1u64
+            }
+            more = any
+        }
+    }
+    let digit_count = digits.len()
+    if digit_count > precision.to_u64() {
+        fail ResultError { kind: .DecimalOverflow { precision }, at: data_at }
+    }
+    let out = std.text.Builder.with_capacity(precision.to_u64() + 3u64)
+    if negative && nonzero_mag {
+        out.push_byte(45u8)
+    }
+    let scale_count = scale.to_u64()
+    if scale_count == 0u64 {
+        let i = digit_count
+        while i > 0u64 {
+            i -= 1u64
+            out.push_byte((48u8 + digits[i]) & 0x7Fu8)
+        }
+    } else {
+        let int_len = if digit_count > scale_count { digit_count - scale_count } else { 0u64 }
+        if int_len == 0u64 {
+            out.push_byte(48u8)
+        } else {
+            let i = digit_count
+            while i > scale_count {
+                i -= 1u64
+                out.push_byte((48u8 + digits[i]) & 0x7Fu8)
+            }
+        }
+        out.push_byte(46u8)
+        let missing = if digit_count < scale_count { scale_count - digit_count } else { 0u64 }
+        let z: u64 = 0u64
+        while z < missing {
+            out.push_byte(48u8)
+            z += 1u64
+        }
+        let frac_len = if digit_count < scale_count { digit_count } else { scale_count }
+        let f = frac_len
+        while f > 0u64 {
+            f -= 1u64
+            out.push_byte((48u8 + digits[f]) & 0x7Fu8)
+        }
+    }
+    out.finish()
+}
+
+priv fn result_decode_varchar(src: [u8], data_at: u64, length: u64, utf8: bool) -> str fails { ResultError } {
+    if length == 0u64 {
+        return ""
+    }
+    if !utf8 {
+        let i: u64 = 0u64
+        while i < length {
+            if src[data_at + i] > 0x7Fu8 {
+                fail ResultError {
+                    kind: .UnsupportedTextEncoding { code: 0xA7u8 },
+                    at: data_at + i,
+                }
+            }
+            i += 1u64
+        }
+    }
+    try {
+        std.text.from_utf8_slice(src[data_at..data_at + length])?
+    } catch {
+        std.Malformed { at } => fail ResultError {
+            kind: .InvalidUtf8 { code: 0xA7u8 },
+            at: data_at + at,
+        },
+    }
+}
+
+priv fn result_decode_utf16(src: [u8], at: u64, bytes: u64) -> str fails { ResultError } {
+    if bytes % 2u64 != 0u64 {
+        fail ResultError { kind: .InvalidValueLength { code: 0xE7u8, length: bytes }, at }
+    }
+    result_need(src, at, bytes)?
+    if bytes == 0u64 {
+        return ""
+    }
+    let units: Vec<u16> = Vec.with_capacity<u16>(bytes / 2u64)
+    let i: u64 = 0
+    while i < bytes {
+        let lo = src[at + i].to_u16()
+        let hi = src[at + i + 1u64].to_u16()
+        units.push(lo + hi * 256u16)
+        i += 2u64
+    }
+    try {
+        std.utf16.utf16_to_utf8_strict(units)?
+    } catch {
+        std.Malformed { .. } => fail ResultError { kind: .InvalidUtf16, at },
+    }
+}
+
+priv fn result_parse_done(
+    src: [u8],
+    mut at: u64,
+    version: Version,
+    kind: ResultDoneKind,
+) -> ResultDone fails { ResultError } {
+    let raw_status = result_take_u16_le(src, mut at)?
+    let cur_cmd = result_take_u16_le(src, mut at)?
+    let count_bytes = if version_uses_u32_done_count(version) { 8u64 } else { 4u64 }
+    result_need(src, at, count_bytes)?
+    let row_count = if count_bytes == 8u64 {
+        std.bytes.load_u64_le(src, at)
+    } else {
+        std.bytes.load_u32_le(src, at).to_u64()
+    }
+    at += count_bytes
+    ResultDone {
+        raw_status,
+        status: result_done_status(raw_status),
+        cur_cmd,
+        row_count,
+        kind,
+    }
+}
+
+priv fn result_done_status(raw: u16) -> ResultDoneStatus {
+    ResultDoneStatus {
+        more: (raw & 0x0001u16) != 0u16,
+        error: (raw & 0x0002u16) != 0u16,
+        in_transaction: (raw & 0x0004u16) != 0u16,
+        count_valid: (raw & 0x0010u16) != 0u16,
+        attention: (raw & 0x0020u16) != 0u16,
+        server_error: (raw & 0x0100u16) != 0u16,
+    }
+}

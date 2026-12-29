@@ -1,0 +1,660 @@
+namespace fang.tds
+
+priv fn rt_b(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn rt_u16_bytes(v: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_u16_le(v)
+    out.into_vec()
+}
+
+priv fn rt_u24_le(v: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    out.push_byte((v & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xFFu64).to_u8())
+    out.into_vec()
+}
+
+priv fn rt_i16_bytes(v: i64) -> Vec<u8> {
+    let mag = if v < 0i64 { (0i64 - v).to_u64() } else { v.to_u64() }
+    let raw = if v < 0i64 { 0x1_0000u64 - mag } else { mag }
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_u16_le(raw.to_u16())
+    out.into_vec()
+}
+
+priv fn rt_i32_bytes(v: i64) -> Vec<u8> {
+    let mag = if v < 0i64 { (0i64 - v).to_u64() } else { v.to_u64() }
+    let raw = if v < 0i64 { 0x1_0000_0000u64 - mag } else { mag }
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_u32_le(raw.to_u32())
+    out.into_vec()
+}
+
+priv fn rt_i64_bytes(v: i64) -> Vec<u8> {
+    let mag = if v < 0i64 { (0i64 - v).to_u64() } else { v.to_u64() }
+    let raw = if v < 0i64 { std.u64.MAX - mag + 1u64 } else { mag }
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_le(raw)
+    out.into_vec()
+}
+
+priv fn rt_u32_bytes(v: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_u32_le(v)
+    out.into_vec()
+}
+
+priv fn rt_u64_bytes(v: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_le(v)
+    out.into_vec()
+}
+
+priv fn rt_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let total: u64 = 0u64
+    for part in parts {
+        total += part.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for part in parts {
+        out.push_bytes(part.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn rt_col(name: str, code: u8, extra: Vec<u8>, flags: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + extra.len())
+    out.push_u32_le(0u32)
+    out.push_u16_le(flags)
+    out.push_byte(code)
+    out.push_bytes(extra.view_of())
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(name)
+    out.push_byte(units.len().to_u8())
+    for unit in units {
+        out.push_u16_le(unit)
+    }
+    out.into_vec()
+}
+
+priv fn rt_metadata(cols: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(RESULT_TOKEN_COLMETADATA)
+    out.push_u16_le(cols.len().to_u16())
+    for col in cols {
+        out.push_bytes(col.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn rt_row(values: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(RESULT_TOKEN_ROW)
+    for value in values {
+        out.push_bytes(value.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn rt_nbcrow(bitmap: [u8], values: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(RESULT_TOKEN_NBCROW)
+    out.push_bytes(bitmap)
+    for value in values {
+        out.push_bytes(value.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn rt_done_token(token: u8, status: u16, cur_cmd: u16, row_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(13u64)
+    out.push_byte(token)
+    out.push_u16_le(status)
+    out.push_u16_le(cur_cmd)
+    out.push_u64_le(row_count)
+    out.into_vec()
+}
+
+priv fn rt_message(token: u8, number: u32, state: u8, class: u8, message: str, server: str, proc: str, line: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(128u64)
+    body.push_u32_le(number)
+    body.push_byte(state)
+    body.push_byte(class)
+    let msg_units: Vec<u16> = std.utf16.utf8_to_utf16(message)
+    body.push_u16_le(msg_units.len().to_u16())
+    for unit in msg_units {
+        body.push_u16_le(unit)
+    }
+    let srv_units: Vec<u16> = std.utf16.utf8_to_utf16(server)
+    body.push_byte(srv_units.len().to_u8())
+    for unit in srv_units {
+        body.push_u16_le(unit)
+    }
+    let proc_units: Vec<u16> = std.utf16.utf8_to_utf16(proc)
+    body.push_byte(proc_units.len().to_u8())
+    for unit in proc_units {
+        body.push_u16_le(unit)
+    }
+    body.push_u32_le(line)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(token)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn rt_b_varchar(mut out: std.bytes.Bytes, text: str) {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    out.push_byte(units.len().to_u8())
+    for unit in units {
+        out.push_u16_le(unit)
+    }
+}
+
+priv fn rt_envchange_body(body: std.bytes.Bytes) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(TOKEN_ENVCHANGE)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn rt_env_database(new_db: str, old_db: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    body.push_byte(ENV_DATABASE)
+    rt_b_varchar(mut body, new_db)
+    rt_b_varchar(mut body, old_db)
+    rt_envchange_body(body)
+}
+
+priv fn rt_env_packet_size(new_size: str, old_size: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(32u64)
+    body.push_byte(ENV_PACKET_SIZE)
+    rt_b_varchar(mut body, new_size)
+    rt_b_varchar(mut body, old_size)
+    rt_envchange_body(body)
+}
+
+priv fn rt_env_txn(change_type: u8, descriptor: u64, begin: bool) -> Vec<u8> {
+    let desc = rt_u64_bytes(descriptor)
+    let body = std.bytes.Bytes.with_capacity(24u64)
+    body.push_byte(change_type)
+    if begin {
+        body.push_byte(8u8)
+        body.push_bytes(desc.view_of())
+        body.push_byte(0u8)
+    } else {
+        body.push_byte(0u8)
+        body.push_byte(8u8)
+        body.push_bytes(desc.view_of())
+    }
+    rt_envchange_body(body)
+}
+
+priv fn rt_collation(utf8: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5u64)
+    let flags: u32 = if utf8 { 0x0400_0000u32 } else { 0u32 }
+    out.push_u32_le(flags)
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+priv fn rt_ushort_extra(max_len: u16, collation: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2u64 + collation.len())
+    out.push_u16_le(max_len)
+    out.push_bytes(collation.view_of())
+    out.into_vec()
+}
+
+priv fn rt_ushort_value(data: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2u64 + data.len())
+    out.push_u16_le(data.len().to_u16())
+    out.push_bytes(data.view_of())
+    out.into_vec()
+}
+
+priv fn rt_plp_known(data: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12u64 + data.len())
+    out.push_u64_le(data.len())
+    if data.len() > 0u64 {
+        out.push_u32_le(data.len().to_u32())
+        out.push_bytes(data.view_of())
+    }
+    out.push_u32_le(0u32)
+    out.into_vec()
+}
+
+priv fn rt_plp_null() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_le(std.u64.MAX)
+    out.into_vec()
+}
+
+priv fn rt_plp_unknown(data: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64 + data.len())
+    out.push_u64_le(std.u64.MAX - 1u64)
+    if data.len() > 0u64 {
+        out.push_u32_le(data.len().to_u32())
+        out.push_bytes(data.view_of())
+    }
+    out.push_u32_le(0u32)
+    out.into_vec()
+}
+
+priv fn rt_expect_error(src: [u8], limits: fang.core.Limits) -> ResultError {
+    try {
+        let _ = result_decode(src, limits)?
+        ResultError { kind: .MissingDone, at: 0 }
+    } catch {
+        e => e,
+    }
+}
+
+test "result decodes fixed integer bit float money datetime and date types" {
+    let cols: Vec<Vec<u8>> = [
+        rt_col("tiny", 0x30u8, [], 0u16),
+        rt_col("small", 0x34u8, [], 0u16),
+        rt_col("int", 0x38u8, [], 0u16),
+        rt_col("big", 0x7Fu8, [], 0u16),
+        rt_col("bit", 0x32u8, [], 0u16),
+        rt_col("real", 0x3Bu8, [], 0u16),
+        rt_col("float", 0x3Eu8, [], 0u16),
+        rt_col("date", 0x28u8, [], 0u16),
+        rt_col("dt", 0x3Du8, [], 0u16),
+        rt_col("sdt", 0x3Au8, [], 0u16),
+        rt_col("money", 0x3Cu8, [], 0u16),
+        rt_col("smoney", 0x7Au8, [], 0u16),
+    ]
+    let meta = rt_metadata(cols)
+    let date_val = rt_concat([rt_b([3u8]), rt_u24_le(738_899u64)])
+    let dt_val = rt_concat([rt_i32_bytes(45304i64), rt_u32_bytes(14_859_150u32)])
+    let sdt_val = rt_concat([rt_u16_bytes(45304u16), rt_u16_bytes(825u16)])
+    let money_val = rt_concat([rt_u32_bytes(0u32), rt_u32_bytes(123_456_789u32)])
+    let smoney_val = rt_i32_bytes(12345i64)
+    let row = rt_row([
+        rt_b([255u8]),
+        rt_i16_bytes(-1234i64),
+        rt_i32_bytes(-123_456i64),
+        rt_i64_bytes(-1_234_567_890_123i64),
+        rt_b([0u8]),
+        rt_b([0x00u8, 0x00u8, 0xC0u8, 0x3Fu8]),
+        rt_b([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x40u8]),
+        date_val,
+        dt_val,
+        sdt_val,
+        money_val,
+        smoney_val,
+    ])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+    let stream = rt_concat([meta, row, done])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    assert batch.sets.len() == 1u64
+    assert batch.sets[0].columns.len() == 12u64
+    assert batch.sets[0].columns[2].name == "int"
+    assert batch.sets[0].columns[2].kind == .Int
+    assert batch.sets[0].rows.len() == 1u64
+    let vals = batch.sets[0].rows[0].values
+    assert vals[0] == fang.core.Value.I64(255i64)
+    assert vals[1] == fang.core.Value.I64(-1234i64)
+    assert vals[2] == fang.core.Value.I64(-123_456i64)
+    assert vals[3] == fang.core.Value.I64(-1_234_567_890_123i64)
+    assert vals[4] == fang.core.Value.Bool(false)
+    assert vals[5] == fang.core.Value.F64(1.5)
+    assert vals[6] == fang.core.Value.F64(2.5)
+    assert vals[7] == fang.core.Value.Date("2024-01-15")
+    assert vals[8] == fang.core.Value.Timestamp("2024-01-15 13:45:30.500")
+    assert vals[9] == fang.core.Value.Timestamp("2024-01-15 13:45:00")
+    assert vals[10] == fang.core.Value.Decimal("12345.6789")
+    assert vals[11] == fang.core.Value.Decimal("1.2345")
+    let meta0 = ResultColumn.meta(batch.sets[0].columns[2])
+    assert meta0.type_name == "INT"
+}
+
+test "result decodes nullable numeric types and null rows" {
+    let cols: Vec<Vec<u8>> = [
+        rt_col("intn8", 0x26u8, [8u8], 1u16),
+        rt_col("intn1", 0x26u8, [1u8], 1u16),
+        rt_col("bitn", 0x68u8, [1u8], 1u16),
+        rt_col("flt4", 0x6Du8, [4u8], 1u16),
+        rt_col("flt8", 0x6Du8, [8u8], 1u16),
+        rt_col("dec", 0x6Au8, [9u8, 10u8, 3u8], 1u16),
+        rt_col("num", 0x6Cu8, [5u8, 5u8, 2u8], 1u16),
+        rt_col("moneyn", 0x6Eu8, [8u8], 1u16),
+        rt_col("datetimen", 0x6Fu8, [8u8], 1u16),
+    ]
+    let meta = rt_metadata(cols)
+    let dec_val = rt_concat([rt_b([9u8, 1u8]), rt_u64_bytes(1_234_567u64)])
+    let num_val = rt_concat([rt_b([5u8, 0u8]), rt_u32_bytes(12345u32)])
+    let money_bytes = rt_concat([rt_u32_bytes(0u32), rt_u32_bytes(123_456_789u32)])
+    let dt_bytes = rt_concat([rt_i32_bytes(45304i64), rt_u32_bytes(14_859_150u32)])
+    let row1 = rt_row([
+        rt_concat([rt_b([8u8]), rt_i64_bytes(-5_000_000_000i64)]),
+        rt_concat([rt_b([1u8]), rt_b([200u8])]),
+        rt_concat([rt_b([1u8]), rt_b([1u8])]),
+        rt_concat([rt_b([4u8]), rt_b([0x00u8, 0x00u8, 0xC0u8, 0x3Fu8])]),
+        rt_concat([rt_b([8u8]), rt_b([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x40u8])]),
+        dec_val,
+        num_val,
+        rt_concat([rt_b([8u8]), money_bytes.clone()]),
+        rt_concat([rt_b([8u8]), dt_bytes.clone()]),
+    ])
+    let row2 = rt_row([
+        rt_b([0u8]),
+        rt_b([0u8]),
+        rt_b([0u8]),
+        rt_b([0u8]),
+        rt_b([0u8]),
+        rt_b([0u8]),
+        rt_b([0u8]),
+        rt_b([0u8]),
+        rt_b([0u8]),
+    ])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 2u64)
+    let stream = rt_concat([meta, row1, row2, done])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    let r1 = batch.sets[0].rows[0].values
+    assert r1[0] == fang.core.Value.I64(-5_000_000_000i64)
+    assert r1[1] == fang.core.Value.I64(200i64)
+    assert r1[2] == fang.core.Value.Bool(true)
+    assert r1[3] == fang.core.Value.F64(1.5)
+    assert r1[4] == fang.core.Value.F64(2.5)
+    assert r1[5] == fang.core.Value.Decimal("1234.567")
+    assert r1[6] == fang.core.Value.Decimal("-123.45")
+    assert r1[7] == fang.core.Value.Decimal("12345.6789")
+    assert r1[8] == fang.core.Value.Timestamp("2024-01-15 13:45:30.500")
+    let r2 = batch.sets[0].rows[1].values
+    for i in 0..9u64 {
+        assert r2[i] == fang.core.Value.Null
+    }
+}
+
+test "result decodes date time datetime2 datetimeoffset and time types" {
+    let cols: Vec<Vec<u8>> = [
+        rt_col("date", 0x28u8, [], 0u16),
+        rt_col("time", 0x29u8, [3u8], 0u16),
+        rt_col("dt2", 0x2Au8, [3u8], 0u16),
+        rt_col("dto", 0x2Bu8, [3u8], 0u16),
+        rt_col("dt", 0x3Du8, [], 0u16),
+        rt_col("sdt", 0x3Au8, [], 0u16),
+    ]
+    let meta = rt_metadata(cols)
+    let days = rt_u24_le(738_899u64)
+    let date_val = rt_concat([rt_b([3u8]), days.clone()])
+    let time_val = rt_concat([rt_b([4u8]), rt_u32_bytes(49_530_500u32)])
+    let dt2_val = rt_concat([rt_b([7u8]), rt_u32_bytes(49_530_500u32), days.clone()])
+    let dto_val = rt_concat([
+        rt_b([9u8]),
+        rt_u32_bytes(42_330_500u32),
+        days.clone(),
+        rt_i16_bytes(120i64),
+    ])
+    let dt_val = rt_concat([rt_i32_bytes(45304i64), rt_u32_bytes(14_859_150u32)])
+    let sdt_val = rt_concat([rt_u16_bytes(45304u16), rt_u16_bytes(825u16)])
+    let row = rt_row([date_val, time_val, dt2_val, dto_val, dt_val, sdt_val])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+    let stream = rt_concat([meta, row, done])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    let vals = batch.sets[0].rows[0].values
+    assert vals[0] == fang.core.Value.Date("2024-01-15")
+    assert vals[1] == fang.core.Value.Str("13:45:30.500")
+    assert vals[2] == fang.core.Value.Timestamp("2024-01-15 13:45:30.500")
+    assert vals[3] == fang.core.Value.Timestamp("2024-01-15 13:45:30.500+02:00")
+    assert vals[4] == fang.core.Value.Timestamp("2024-01-15 13:45:30.500")
+    assert vals[5] == fang.core.Value.Timestamp("2024-01-15 13:45:00")
+}
+
+test "result decodes char nchar varchar nvarchar binary varbinary and uniqueidentifier" {
+    let coll_ascii = rt_collation(false)
+    let coll_utf8 = rt_collation(true)
+    let coll_utf16 = rt_collation(false)
+    let cols: Vec<Vec<u8>> = [
+        rt_col("ch", 0xAFu8, rt_ushort_extra(4u16, coll_ascii), 0u16),
+        rt_col("vc", 0xA7u8, rt_ushort_extra(10u16, coll_utf8), 0u16),
+        rt_col("nvc", 0xE7u8, rt_ushort_extra(20u16, coll_utf16), 0u16),
+        rt_col("nch", 0xEFu8, rt_ushort_extra(10u16, coll_utf16), 0u16),
+        rt_col("bin", 0xADu8, rt_ushort_extra(4u16, []), 0u16),
+        rt_col("vbin", 0xA5u8, rt_ushort_extra(10u16, []), 0u16),
+        rt_col("guid", 0x24u8, [16u8], 0u16),
+    ]
+    let meta = rt_metadata(cols)
+    let utf16_hello = rt_utf16("héllo")
+    let utf16_abc = rt_utf16("abc")
+    let guid_bytes = rt_b([0x33u8, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+    let row1 = rt_row([
+        rt_ushort_value(rt_b([97u8, 98, 32, 32])),
+        rt_ushort_value(rt_b([104u8, 195, 169, 108, 108, 111])),
+        rt_ushort_value(utf16_hello),
+        rt_ushort_value(utf16_abc),
+        rt_ushort_value(rt_b([0u8, 1, 2, 255])),
+        rt_ushort_value(rt_b([0xDEu8, 0xAD, 0xBE])),
+        rt_concat([rt_b([16u8]), guid_bytes]),
+    ])
+    let row2 = rt_row([
+        rt_u16_bytes(0xFFFFu16),
+        rt_u16_bytes(0xFFFFu16),
+        rt_u16_bytes(0xFFFFu16),
+        rt_u16_bytes(0xFFFFu16),
+        rt_u16_bytes(0xFFFFu16),
+        rt_u16_bytes(0xFFFFu16),
+        rt_b([0u8]),
+    ])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 2u64)
+    let stream = rt_concat([meta, row1, row2, done])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    let r1 = batch.sets[0].rows[0].values
+    assert r1[0] == fang.core.Value.Str("ab  ")
+    assert r1[1] == fang.core.Value.Str("héllo")
+    assert r1[2] == fang.core.Value.Str("héllo")
+    assert r1[3] == fang.core.Value.Str("abc")
+    assert r1[4] == fang.core.Value.Bytes(rt_b([0u8, 1, 2, 255]))
+    assert r1[5] == fang.core.Value.Bytes(rt_b([0xDEu8, 0xAD, 0xBE]))
+    assert r1[6] == fang.core.Value.Str("00112233-4455-6677-8899-aabbccddeeff")
+    let r2 = batch.sets[0].rows[1].values
+    for i in 0..7u64 {
+        assert r2[i] == fang.core.Value.Null
+    }
+}
+
+priv fn rt_utf16(text: str) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for unit in units {
+        out.push_u16_le(unit)
+    }
+    out.into_vec()
+}
+
+test "result decodes PLP varchar(max), nvarchar(max) and varbinary(max)" {
+    let cols: Vec<Vec<u8>> = [
+        rt_col("vmax", 0xA7u8, rt_ushort_extra(0xFFFFu16, rt_collation(true)), 1u16),
+        rt_col("nvmax", 0xE7u8, rt_ushort_extra(0xFFFFu16, rt_collation(false)), 1u16),
+        rt_col("vbmax", 0xA5u8, rt_ushort_extra(0xFFFFu16, []), 1u16),
+    ]
+    let meta = rt_metadata(cols)
+    // Build a multi-chunk known-length varchar(max) value: "he" + "llo".
+    let vmax = std.bytes.Bytes.with_capacity(32u64)
+    vmax.push_u64_le(5u64)
+    vmax.push_u32_le(2u32)
+    vmax.push_bytes([104u8, 101])
+    vmax.push_u32_le(3u32)
+    vmax.push_bytes([108u8, 108, 111])
+    vmax.push_u32_le(0u32)
+    let nvmax = rt_plp_unknown(rt_utf16("hi"))
+    let vbmax = rt_plp_known(rt_b([1u8, 2, 3]))
+    let row1 = rt_row([rt_plp_null(), rt_plp_null(), rt_plp_null()])
+    let row2 = rt_row([vmax.into_vec(), nvmax, vbmax])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 2u64)
+    let stream = rt_concat([meta, row1, row2, done])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    let r1 = batch.sets[0].rows[0].values
+    assert r1[0] == fang.core.Value.Null
+    assert r1[1] == fang.core.Value.Null
+    assert r1[2] == fang.core.Value.Null
+    let r2 = batch.sets[0].rows[1].values
+    assert r2[0] == fang.core.Value.Str("hello")
+    assert r2[1] == fang.core.Value.Str("hi")
+    assert r2[2] == fang.core.Value.Bytes(rt_b([1u8, 2, 3]))
+    assert batch.sets[0].columns[0].max_length == 0xFFFFu64
+}
+
+test "result decodes ERROR INFO ENVCHANGE DONEINPROC DONEPROC and transaction descriptors" {
+    let desc: u64 = 0x1122_3344_5566_7788u64
+    let meta = rt_metadata([rt_col("n", 0x38u8, [], 1u16)])
+    let row = rt_row([rt_i32_bytes(7i64)])
+    let done_in_proc = rt_done_token(RESULT_TOKEN_DONEINPROC, 0x0011u16, 0x00C1u16, 1u64)
+    let info = rt_message(TOKEN_INFO, 5701u32, 1u8, 0u8, "info text", "SQLSRV", "", 1u32)
+    let err = rt_message(TOKEN_ERROR, 208u32, 1u8, 16u8, "invalid object name", "SQLSRV", "proc1", 9u32)
+    let env_db = rt_env_database("db2", "db1")
+    let env_size = rt_env_packet_size("8192", "4096")
+    let env_begin = rt_env_txn(ENV_BEGIN_TRANSACTION, desc, true)
+    let done_proc = rt_done_token(RESULT_TOKEN_DONEPROC, 0x0001u16, 0u16, 0u64)
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 0u64)
+    let stream = rt_concat([
+        meta,
+        row,
+        done_in_proc,
+        info.clone(),
+        err.clone(),
+        env_db,
+        env_size,
+        env_begin.clone(),
+        done_proc,
+        done.clone(),
+    ])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    assert batch.sets.len() == 1u64
+    assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(7i64)
+    assert batch.done.len() == 3u64
+    assert batch.done[0].kind == .DoneInProc
+    assert batch.done[1].kind == .DoneProc
+    assert batch.done[2].kind == .Done
+    assert batch.errors.len() == 1u64
+    assert batch.errors[0].number == 208u32
+    assert batch.errors[0].message == "invalid object name"
+    assert batch.errors[0].server_name == "SQLSRV"
+    assert batch.errors[0].proc_name == "proc1"
+    assert batch.errors[0].line == 9u32
+    assert batch.info.len() == 1u64
+    assert batch.info[0].message == "info text"
+    assert batch.env_changes.len() == 3u64
+    assert batch.packet_size == .Some(8192u64)
+    assert batch.transaction_descriptor == desc
+
+    // Commit and rollback clear the active transaction descriptor.
+    let cmeta = rt_metadata([rt_col("n", 0x38u8, [], 1u16)])
+    let commit = rt_env_txn(ENV_COMMIT_TRANSACTION, desc, false)
+    let rollback = rt_env_txn(ENV_ROLLBACK_TRANSACTION, desc, false)
+    let commit_stream = rt_concat([
+        cmeta.clone(),
+        rt_row([rt_i32_bytes(1i64)]),
+        env_begin.clone(),
+        commit,
+        done.clone(),
+    ])
+    let b1 = result_decode(commit_stream.view_of(), fang.core.Limits {})?
+    assert b1.transaction_descriptor == 0u64
+    let rollback_stream = rt_concat([
+        cmeta,
+        rt_row([rt_i32_bytes(1i64)]),
+        env_begin,
+        rollback,
+        done,
+    ])
+    let b2 = result_decode(rollback_stream.view_of(), fang.core.Limits {})?
+    assert b2.transaction_descriptor == 0u64
+}
+
+test "result decodes NBCROW nulls and rejects malformed or over-limit streams" {
+    let meta = rt_metadata([
+        rt_col("i", 0x26u8, [4u8], 1u16),
+        rt_col("v", 0xA7u8, rt_ushort_extra(8u16, rt_collation(false)), 1u16),
+    ])
+    let nbc = rt_nbcrow([0x01u8], [rt_ushort_value(rt_b([111u8, 107]))])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+    let stream = rt_concat([meta.clone(), nbc, done.clone()])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    assert batch.sets[0].rows[0].values[0] == fang.core.Value.Null
+    assert batch.sets[0].rows[0].values[1] == fang.core.Value.Str("ok")
+
+    // NBCROW claiming non-null while encoding a null marker is rejected.
+    let bad_nbc = rt_nbcrow([0x00u8], [rt_b([0u8]), rt_ushort_value(rt_b([111u8, 107]))])
+    let bad_stream = rt_concat([meta.clone(), bad_nbc, done.clone()])
+    let bad = rt_expect_error(bad_stream.view_of(), fang.core.Limits {})
+    assert bad.kind == ResultErrorKind.NullMarkerInNbcRow { column: 0u64 }
+
+    // Over-limit column count.
+    let two_cols = rt_concat([
+        rt_metadata([
+            rt_col("a", 0x38u8, [], 1u16),
+            rt_col("b", 0x38u8, [], 1u16),
+        ]),
+        rt_row([rt_i32_bytes(1i64), rt_i32_bytes(2i64)]),
+        done.clone(),
+    ])
+    let lim_col = rt_expect_error(two_cols.view_of(), fang.core.Limits { max_columns: 1u64 })
+    assert lim_col.kind == ResultErrorKind.TooManyColumns { count: 2u64, limit: 1u64 }
+
+    // Over-limit row count.
+    let two_rows = rt_concat([
+        rt_metadata([rt_col("a", 0x38u8, [], 1u16)]),
+        rt_row([rt_i32_bytes(1i64)]),
+        rt_row([rt_i32_bytes(2i64)]),
+        done.clone(),
+    ])
+    let lim_row = rt_expect_error(two_rows.view_of(), fang.core.Limits { max_rows: 1u64 })
+    assert lim_row.kind == ResultErrorKind.TooManyRows { rows: 2u64, limit: 1u64 }
+
+    // Over-limit value and input length.
+    let big_val = rt_concat([
+        rt_metadata([rt_col("v", 0xA7u8, rt_ushort_extra(8u16, rt_collation(false)), 1u16)]),
+        rt_row([rt_ushort_value(rt_b([104u8, 101, 108, 108, 111]))]),
+        done.clone(),
+    ])
+    let lim_val = rt_expect_error(big_val.view_of(), fang.core.Limits { max_value_bytes: 4u64 })
+    assert lim_val.kind == ResultErrorKind.ValueExceedsLimit { bytes: 5u64, limit: 4u64 }
+    let lim_in = rt_expect_error(stream.view_of(), fang.core.Limits { max_response_bytes: 4u64 })
+    assert lim_in.kind == ResultErrorKind.InputTooLarge { bytes: stream.len(), limit: 4u64 }
+
+    // PLP declared length mismatch and chunk over limit.
+    let plp_meta = rt_metadata([rt_col("p", 0xA5u8, rt_ushort_extra(0xFFFFu16, []), 1u16)])
+    let bad_plp = std.bytes.Bytes.with_capacity(24u64)
+    bad_plp.push_u64_le(10u64)
+    bad_plp.push_u32_le(2u32)
+    bad_plp.push_bytes([1u8, 2])
+    bad_plp.push_u32_le(0u32)
+    let plp_stream = rt_concat([plp_meta.clone(), rt_row([bad_plp.into_vec()]), done.clone()])
+    let plp_err = rt_expect_error(plp_stream.view_of(), fang.core.Limits {})
+    assert plp_err.kind == ResultErrorKind.PlpLengthMismatch { expected: 10u64, got: 2u64 }
+    let over_plp = rt_plp_unknown(rt_b([1u8, 2, 3]))
+    let plp_over_stream = rt_concat([plp_meta, rt_row([over_plp]), done.clone()])
+    let plp_over = rt_expect_error(plp_over_stream.view_of(), fang.core.Limits { max_value_bytes: 2u64 })
+    assert plp_over.kind == ResultErrorKind.ValueExceedsLimit { bytes: 3u64, limit: 2u64 }
+
+    // Unsupported token, unsupported type, missing metadata, missing done, trailing bytes.
+    let unsupported_tok = rt_concat([rt_b([0x99u8]), done.clone()])
+    assert rt_expect_error(unsupported_tok.view_of(), fang.core.Limits {}).kind == ResultErrorKind.UnsupportedToken { token: 0x99u8 }
+    let unsupported_type = rt_concat([
+        rt_metadata([rt_col("x", 0xF5u8, [], 1u16)]),
+        done.clone(),
+    ])
+    assert rt_expect_error(unsupported_type.view_of(), fang.core.Limits {}).kind == ResultErrorKind.UnsupportedType { code: 0xF5u8 }
+    let no_meta = rt_concat([rt_row([rt_i32_bytes(1i64)]), done.clone()])
+    assert rt_expect_error(no_meta.view_of(), fang.core.Limits {}).kind is .RowWithoutMetadata
+    let no_done = rt_concat([rt_metadata([rt_col("a", 0x38u8, [], 1u16)]), rt_row([rt_i32_bytes(1i64)])])
+    assert rt_expect_error(no_done.view_of(), fang.core.Limits {}).kind is .MissingDone
+    let trailing = rt_concat([rt_metadata([rt_col("a", 0x38u8, [], 1u16)]), done.clone(), rt_b([0x00u8])])
+    assert rt_expect_error(trailing.view_of(), fang.core.Limits {}).kind == ResultErrorKind.TrailingBytes { bytes: 1u64 }
+
+    // Non-UTF8 collation rejects non-ASCII varchar bytes.
+    let ascii_only = rt_concat([
+        rt_metadata([rt_col("v", 0xA7u8, rt_ushort_extra(8u16, rt_collation(false)), 1u16)]),
+        rt_row([rt_ushort_value(rt_b([0xC3u8, 0xA9]))]),
+        done,
+    ])
+    assert rt_expect_error(ascii_only.view_of(), fang.core.Limits {}).kind is .UnsupportedTextEncoding { .. }
+}

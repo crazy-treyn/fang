@@ -1,0 +1,391 @@
+/// Shared dialects, redacted errors, limits and result descriptors.
+namespace fang.core
+
+/// Database or warehouse family a fang driver targets.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    SqlServer
+    Fabric
+    BigQuery
+    Snowflake
+    Postgres
+    Generic
+}
+
+/// Stable diagnostic category shared by all fang drivers.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    InvalidConfig
+    Connect
+    Tls
+    Auth
+    Routing
+    Protocol
+    Query
+    Conflict
+    Transient
+    Timeout
+    LimitExceeded
+    Unsupported
+}
+
+/// True when retrying the same logical operation may reasonably succeed.
+pub fn ErrorKind.is_retryable(kind: ErrorKind) -> bool {
+    match kind {
+        .Connect | .Conflict | .Transient | .Timeout => true,
+        _ => false,
+    }
+}
+
+/// A short stable name for diagnostics and logs.
+pub fn ErrorKind.name(kind: ErrorKind) -> str {
+    match kind {
+        .InvalidConfig => "invalid_config"
+        .Connect => "connect"
+        .Tls => "tls"
+        .Auth => "auth"
+        .Routing => "routing"
+        .Protocol => "protocol"
+        .Query => "query"
+        .Conflict => "conflict"
+        .Transient => "transient"
+        .Timeout => "timeout"
+        .LimitExceeded => "limit_exceeded"
+        .Unsupported => "unsupported"
+    }
+}
+
+/// Fixed marker used whenever a secret is redacted.
+pub const REDACTED: str = "<redacted>"
+
+/// A driver error with a redacted, bounded diagnostic message.
+///
+/// Constructors always pass `message` through [[redact]] so credentials,
+/// passwords, tokens and URLs with userinfo never reach diagnostics.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub code: i32 = 0
+    pub sql_state: str = ""
+    pub message: str = ""
+    pub retryable: bool = false
+}
+
+/// Construct an error with retryability derived from `kind` and a redacted
+/// message.
+pub fn Error.new(kind: ErrorKind, message: str) -> Error {
+    Error {
+        kind,
+        code: 0i32,
+        sql_state: "",
+        message: redact(message),
+        retryable: ErrorKind.is_retryable(kind),
+    }
+}
+
+/// Construct an error carrying a native/server error code.
+pub fn Error.with_code(kind: ErrorKind, code: i32, message: str) -> Error {
+    Error {
+        kind,
+        code,
+        sql_state: "",
+        message: redact(message),
+        retryable: ErrorKind.is_retryable(kind),
+    }
+}
+
+/// Construct an error carrying a code, SQLSTATE and redacted message.
+pub fn Error.with_sql(kind: ErrorKind, code: i32, sql_state: str, message: str) -> Error {
+    Error {
+        kind,
+        code,
+        sql_state: sql_state.clone(),
+        message: redact(message),
+        retryable: ErrorKind.is_retryable(kind),
+    }
+}
+
+/// Construct a SQL query error with an explicit code and SQLSTATE.
+pub fn Error.query(code: i32, sql_state: str, message: str) -> Error {
+    Error.with_sql(.Query, code, sql_state, message)
+}
+
+/// Return a copy of `e` whose `message` has been through [[redact]].
+pub fn Error.sanitized(e: Error) -> Error {
+    Error {
+        kind: e.kind,
+        code: e.code,
+        sql_state: e.sql_state.clone(),
+        message: redact(e.message),
+        retryable: e.retryable,
+    }
+}
+
+/// Override the retryable flag on an error.
+pub fn Error.with_retryable(e: Error, retryable: bool) -> Error {
+    Error {
+        kind: e.kind,
+        code: e.code,
+        sql_state: e.sql_state.clone(),
+        message: e.message.clone(),
+        retryable,
+    }
+}
+
+/// Never reveal a secret value; always returns the fixed redaction marker.
+pub fn redact_secret(_secret: str) -> str {
+    REDACTED
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn is_sensitive_key_bytes(src: [u8], start: u64, end: u64) -> bool {
+    let len = end - start
+    let keys = [
+        "password", "passwd", "pwd", "pass",
+        "token", "access_token", "refresh_token", "id_token",
+        "secret", "client_secret", "api_key", "apikey",
+        "authorization", "cookie", "sig", "signature", "sas",
+    ]
+    for key in keys {
+        let kb = std.bytes.of_str(key)
+        if kb.len() == len {
+            let same = true
+            for k in 0..len {
+                if lower_byte(src[start + k]) != kb[k] {
+                    same = false
+                }
+            }
+            if same { return true }
+        }
+    }
+    for suffix in ["_token", "_secret", "_password", "_passwd", "_apikey", "_api_key"] {
+        let sb = std.bytes.of_str(suffix)
+        if len >= sb.len() {
+            let off = len - sb.len()
+            let same = true
+            for k in 0..sb.len() {
+                if lower_byte(src[start + off + k]) != sb[k] {
+                    same = false
+                }
+            }
+            if same { return true }
+        }
+    }
+    false
+}
+
+priv fn value_delimiter(b: u8) -> bool {
+    b == '&' || b == ';' || b == ',' || b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        || b == '"' || b == '\'' || b == ')' || b == ']' || b == '}' || b == '>'
+}
+
+/// Redact credential-like material from arbitrary diagnostic text.
+///
+/// Handles URL userinfo (`scheme://user:pass@host`), `key=value` and
+/// `key: value` pairs for common secret names, `Authorization: Bearer ...`
+/// headers and quoted values. Unrelated text is returned unchanged.
+pub fn redact(text: str) -> str {
+    if text.len() == 0u64 { return "" }
+    let src = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
+    let i: u64 = 0
+    while i < src.len() {
+        if i + 3u64 <= src.len() && src[i] == ':' && src[i + 1u64] == '/' && src[i + 2u64] == '/' {
+            out.push_byte(':')
+            out.push_byte('/')
+            out.push_byte('/')
+            i += 3u64
+            let auth_end = i
+            while auth_end < src.len() {
+                let b = src[auth_end]
+                if b == '/' || b == '?' || b == '#' || value_delimiter(b) {
+                    break
+                }
+                auth_end += 1u64
+            }
+            let at_pos: Option<u64> = .None
+            let scan = i
+            while scan < auth_end {
+                if src[scan] == '@' {
+                    at_pos = .Some(scan)
+                    break
+                }
+                scan += 1u64
+            }
+            if at_pos is .Some(at) {
+                out.push_str(REDACTED)
+                out.push_byte('@')
+                let j = at + 1u64
+                while j < auth_end {
+                    out.push_byte(src[j])
+                    j += 1u64
+                }
+                i = auth_end
+                continue
+            }
+            continue
+        }
+        if is_ident_char(src[i]) && (i == 0u64 || !is_ident_char(src[i - 1u64])) {
+            let start = i
+            let ident_end = start
+            while ident_end < src.len() && is_ident_char(src[ident_end]) {
+                ident_end += 1u64
+            }
+            if ident_end - start > 0u64 && ident_end - start <= 32u64
+                && is_sensitive_key_bytes(src, start, ident_end)
+            {
+                let sep = ident_end
+                if sep < src.len() && (src[sep] == '"' || src[sep] == '\'') {
+                    sep += 1u64
+                }
+                while sep < src.len() && (src[sep] == ' ' || src[sep] == '\t') {
+                    sep += 1u64
+                }
+                if sep < src.len() && (src[sep] == '=' || src[sep] == ':') {
+                    let colon_sep = src[sep] == ':'
+                    out.push_bytes(src[i..sep + 1u64])
+                    i = sep + 1u64
+                    while i < src.len() && (src[i] == ' ' || src[i] == '\t') {
+                        out.push_byte(src[i])
+                        i += 1u64
+                    }
+                    let value_start = i
+                    if value_start < src.len() && (src[value_start] == '"' || src[value_start] == '\'') {
+                        let quote = src[value_start]
+                        let value_end = value_start + 1u64
+                        while value_end < src.len() {
+                            if src[value_end] == quote {
+                                let escaped = value_end > value_start + 1u64 && src[value_end - 1u64] == '\\'
+                                if !escaped { break }
+                            }
+                            value_end += 1u64
+                        }
+                        if value_end < src.len() {
+                            out.push_byte(quote)
+                            out.push_str(REDACTED)
+                            out.push_byte(quote)
+                            i = value_end + 1u64
+                            continue
+                        }
+                    } else {
+                        let value_end = value_start
+                        if colon_sep {
+                            while value_end < src.len() && src[value_end] != '\r' && src[value_end] != '\n' {
+                                value_end += 1u64
+                            }
+                        } else {
+                            while value_end < src.len() && !value_delimiter(src[value_end]) {
+                                value_end += 1u64
+                            }
+                        }
+                        if value_end > value_start {
+                            out.push_str(REDACTED)
+                            i = value_end
+                            continue
+                        }
+                    }
+                    continue
+                }
+            }
+            out.push_bytes(src[start..ident_end])
+            i = ident_end
+            continue
+        }
+        out.push_byte(src[i])
+        i += 1u64
+    }
+    out.into_str() ?? ""
+}
+
+/// Default caller-configurable bounds. All are positive and may be overridden
+/// by constructing a `Limits` value.
+pub const DEFAULT_MAX_ROWS: u64 = 100_000
+pub const DEFAULT_MAX_COLUMNS: u64 = 1_024
+pub const DEFAULT_MAX_VALUE_BYTES: u64 = 1_048_576
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 67_108_864
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000
+pub const DEFAULT_IO_TIMEOUT_MS: u64 = 30_000
+
+/// Caller-configurable bounds for a driver session or operation.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_rows: u64 = DEFAULT_MAX_ROWS
+    pub max_columns: u64 = DEFAULT_MAX_COLUMNS
+    pub max_value_bytes: u64 = DEFAULT_MAX_VALUE_BYTES
+    pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES
+    pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    pub io_timeout_ms: u64 = DEFAULT_IO_TIMEOUT_MS
+}
+
+/// Reject zero bounds before starting work.
+pub fn Limits.check(limits: Limits) fails { Error } {
+    if limits.max_rows == 0u64 {
+        fail Error.new(.InvalidConfig, "max_rows must be greater than zero")
+    }
+    if limits.max_columns == 0u64 {
+        fail Error.new(.InvalidConfig, "max_columns must be greater than zero")
+    }
+    if limits.max_value_bytes == 0u64 {
+        fail Error.new(.InvalidConfig, "max_value_bytes must be greater than zero")
+    }
+    if limits.max_response_bytes == 0u64 {
+        fail Error.new(.InvalidConfig, "max_response_bytes must be greater than zero")
+    }
+    if limits.connect_timeout_ms == 0u64 {
+        fail Error.new(.InvalidConfig, "connect_timeout_ms must be greater than zero")
+    }
+    if limits.io_timeout_ms == 0u64 {
+        fail Error.new(.InvalidConfig, "io_timeout_ms must be greater than zero")
+    }
+}
+
+/// Column metadata shared by every fang driver.
+@derive(Eq, Show)
+pub struct ColumnMeta {
+    pub name: str
+    pub type_name: str
+    pub nullable: bool = true
+    pub precision: u8 = 0
+    pub scale: u8 = 0
+}
+
+/// A decoded cell value shared by every fang driver.
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Bool(bool)
+    I64(i64)
+    F64(f64)
+    Decimal(str)
+    Str(str)
+    Bytes(Vec<u8>)
+    Date(str)
+    Timestamp(str)
+}
+
+/// True for `Value.Null`.
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+/// A short stable type label for diagnostics.
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(_) => "bool"
+        .I64(_) => "i64"
+        .F64(_) => "f64"
+        .Decimal(_) => "decimal"
+        .Str(_) => "str"
+        .Bytes(_) => "bytes"
+        .Date(_) => "date"
+        .Timestamp(_) => "timestamp"
+    }
+}

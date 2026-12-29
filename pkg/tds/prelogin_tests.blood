@@ -1,0 +1,599 @@
+namespace fang.tds
+
+priv fn read_prelogin_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("testdata/$name") catch {
+        std.sys.IoError { .. } => std.sys.Fs.read_text("pkg/tds/testdata/$name")?
+        _ => ?
+    }
+    let compact = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(text) {
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { compact.push_byte(b) }
+    }
+    let out = std.bytes.Bytes.with_capacity(compact.len() / 2)
+    out.push_hex_decoded(std.bytes.to_str(compact.view_of())?)?
+    out.into_vec()
+}
+
+priv fn prelogin_request_error(src: [u8]) -> PreloginError {
+    try {
+        let _ = decode_request(src)?
+        PreloginError { kind: .Empty, at: 0 }
+    } catch {
+        PreloginError { kind, at } => PreloginError { kind, at }
+    }
+}
+
+priv fn prelogin_response_error(src: [u8]) -> PreloginError {
+    try {
+        let _ = decode_response(src)?
+        PreloginError { kind: .Empty, at: 0 }
+    } catch {
+        PreloginError { kind, at } => PreloginError { kind, at }
+    }
+}
+
+priv fn prelogin_encode_request_error(req: Request) -> PreloginError {
+    try {
+        let _ = encode_request(req)?
+        PreloginError { kind: .Empty, at: 0 }
+    } catch {
+        PreloginError { kind, at } => PreloginError { kind, at }
+    }
+}
+
+priv fn prelogin_encode_response_error(resp: Response) -> PreloginError {
+    try {
+        let _ = encode_response(resp)?
+        PreloginError { kind: .Empty, at: 0 }
+    } catch {
+        PreloginError { kind, at } => PreloginError { kind, at }
+    }
+}
+
+priv fn prelogin_validate_error(policy: EncryptionPolicy, req: Request, resp: Response) -> PreloginError {
+    try {
+        let _ = validate_fabric_entra(policy, req, resp)?
+        PreloginError { kind: .Empty, at: 0 }
+    } catch {
+        PreloginError { kind, at } => PreloginError { kind, at }
+    }
+}
+
+priv fn prelogin_one_option(token: u8, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6 + data.len())
+    out.push_byte(token)
+    out.push_u16_be(6u16)
+    out.push_u16_be(data.len().to_u16())
+    out.push_byte(PRELOGIN_TERMINATOR)
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn prelogin_two_options(token: u8, data: [u8]) -> Vec<u8> {
+    let table_len: u16 = 11
+    let second_offset: u16 = 6 + table_len
+    let out = std.bytes.Bytes.with_capacity(table_len.to_u64() + 6 + data.len())
+    out.push_byte(OPTION_VERSION)
+    out.push_u16_be(table_len)
+    out.push_u16_be(6u16)
+    out.push_byte(token)
+    out.push_u16_be(second_offset)
+    out.push_u16_be(data.len().to_u16())
+    out.push_byte(PRELOGIN_TERMINATOR)
+    out.push_bytes([1u8, 0, 0, 0, 0, 0])
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn prelogin_pattern(count: u64, start: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count { out.push(start + i.to_u8()) }
+    out
+}
+
+priv fn prelogin_req_bytes(start: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..16u64 { out.push(start + i.to_u8()) }
+    out
+}
+
+priv fn prelogin_server_version() -> PreloginVersion {
+    PreloginVersion { major: 16, minor: 0, build: 1000, subbuild: 0 }
+}
+
+test "MS-TDS 4.1 PRELOGIN request payload decodes and re-encodes exactly" {
+    provide { std.sys.Host } {
+        let raw = read_prelogin_fixture("ms_tds_4_1_prelogin.hex")?
+        assert raw.len() == 47
+        let limits = Limits {}
+        let packet = decode_packet(raw.view_of(), limits)?
+        let req = decode_request(packet.payload.view_of())?
+        assert req.version == PreloginVersion { major: 9, minor: 0, build: 0, subbuild: 0 }
+        assert req.encryption == .Some(.On)
+        assert req.instance.len() == 0
+        assert req.thread_id == .Some(3512u32)
+        assert req.mars == .Some(true)
+        assert req.trace_id is .None
+        assert !req.fed_auth_required
+        assert req.nonce is .None
+        assert req.unknown.len() == 0
+
+        let payload = encode_request(req)?
+        assert payload == packet.payload
+        let wrapped = encode_message(.PreLogin, payload.view_of(), MessageOptions {}, limits)?
+        assert wrapped == raw
+    }
+}
+
+test "Fabric Entra strict request fixture round trips and wraps as type 0x12" {
+    provide { std.sys.Host } {
+        let raw = read_prelogin_fixture("prelogin_fabric_entra_request.hex")?
+        assert raw.len() == 86
+        let req = decode_request(raw.view_of())?
+        assert req.version == CLIENT_VERSION
+        assert req.encryption == .Some(.NotSupported)
+        assert req.instance.len() == 0
+        assert req.thread_id == .Some(0x01020304u32)
+        assert req.mars == .Some(false)
+        let trace = match req.trace_id {
+            .Some(t) => t,
+            .None => fail PreloginError { kind: .Empty, at: 0 },
+        }
+        let conn = prelogin_req_bytes(0x00)
+        let act = prelogin_req_bytes(0x10)
+        for i in 0..16u64 {
+            assert trace.connection_id[i] == conn[i]
+            assert trace.activity_id[i] == act[i]
+        }
+        assert trace.sequence == 0x11223344u32
+        assert req.fed_auth_required
+        assert req.nonce is .None
+        assert req.unknown.len() == 0
+        assert encode_request(req)? == raw
+
+        let built = fabric_entra_request(.Strict, CLIENT_VERSION, 0x01020304u32)
+        assert built.encryption == .Some(.NotSupported)
+        assert built.instance.len() == 0
+        assert built.fed_auth_required
+        assert built.mars == .Some(false)
+        let built_bytes = encode_request(built)?
+        assert decode_request(built_bytes.view_of())? == built
+        let mandatory = fabric_entra_request(.Mandatory, CLIENT_VERSION, 7u32)
+        assert mandatory.encryption == .Some(.On)
+        assert mandatory.fed_auth_required
+
+        let limits = Limits {}
+        let packet = encode_message(.PreLogin, raw.view_of(), MessageOptions {}, limits)?
+        assert packet.len() == 94
+        let decoded_packet = decode_packet(packet.view_of(), limits)?
+        assert decoded_packet.header.kind == .PreLogin
+        assert decode_packet(packet.view_of(), limits)?.payload == raw
+    }
+}
+
+test "Fabric Entra response fixture decodes metadata, nonce, unknown option and re-encodes" {
+    provide { std.sys.Host } {
+        let raw = read_prelogin_fixture("prelogin_fabric_entra_response.hex")?
+        assert raw.len() == 81
+        let resp = decode_response(raw.view_of())?
+        assert resp.version == prelogin_server_version()
+        assert resp.encryption == .Some(.On)
+        assert resp.instance_matches == .Some(true)
+        assert resp.thread_id is .None
+        assert resp.mars == .Some(false)
+        assert resp.trace_id is .None
+        assert resp.fed_auth_required == .Some(true)
+        let nonce = prelogin_pattern(32, 0)
+        assert resp.nonce == .Some(nonce)
+        assert resp.fed_auth_echo()
+        assert resp.unknown.len() == 1
+        assert resp.unknown[0].token == 0x10
+        assert resp.unknown[0].data == [0xDEu8, 0xAD, 0xBE]
+        assert encode_response(resp)? == raw
+    }
+}
+
+test "strict TDS 8.0 response accepts ignored encryption and empty THREADID" {
+    provide { std.sys.Host } {
+        let raw = read_prelogin_fixture("prelogin_strict_response.hex")?
+        assert raw.len() == 41
+        let resp = decode_response(raw.view_of())?
+        assert resp.version == prelogin_server_version()
+        assert resp.encryption == .Some(.NotSupported)
+        assert resp.instance_matches == .Some(true)
+        assert resp.thread_id is .None
+        assert resp.mars == .Some(false)
+        assert resp.fed_auth_required == .Some(true)
+        assert resp.nonce is .None
+        assert resp.unknown.len() == 0
+        let reencoded = encode_response(resp)?
+        assert decode_response(reencoded.view_of())? == resp
+
+        let req = fabric_entra_request(.Strict, CLIENT_VERSION, 42u32)
+        let sess = validate_fabric_entra(.Strict, req, resp)?
+        assert sess.protection == .TlsBeforeTds
+        assert sess.encryption == .Some(.NotSupported)
+        assert sess.fed_auth_echo
+        assert sess.server_nonce is .None
+    }
+}
+
+test "Fabric Entra policy rejects plaintext downgrade, missing FEDAUTH, bad instance and unexpected nonce" {
+    provide { std.sys.Host } {
+        let resp_raw = read_prelogin_fixture("prelogin_fabric_entra_response.hex")?
+        let resp = decode_response(resp_raw.view_of())?
+        let req = fabric_entra_request(.Mandatory, CLIENT_VERSION, 7u32)
+        // The fixture server sends a nonce; the client must have offered NONCEOPT.
+        assert prelogin_validate_error(.Mandatory, req, resp) == PreloginError {
+            kind: .UnexpectedNonce, at: 0,
+        }
+        let req_nonce = req
+        req_nonce.nonce = .Some(prelogin_pattern(32, 0x40))
+        let sess = validate_fabric_entra(.Mandatory, req_nonce, resp)?
+        assert sess.protection == .FullSessionTls
+        assert sess.encryption == .Some(.On)
+        assert sess.fed_auth_echo
+        assert sess.server_nonce == .Some(prelogin_pattern(32, 0))
+
+        let base_req = fabric_entra_request(.Mandatory, CLIENT_VERSION, 7u32)
+        let base_resp = Response {
+            version: prelogin_server_version(),
+            encryption: .Some(.On),
+            instance_matches: .Some(true),
+            fed_auth_required: .Some(true),
+        }
+        let ok = validate_fabric_entra(.Mandatory, base_req, base_resp)?
+        assert ok.protection == .FullSessionTls
+
+        // Server downgrade values are refused; omission is refused too.
+        for value in [Encryption.Off, Encryption.NotSupported, Encryption.ClientCertOn] {
+            let bad_resp = Response {
+                version: prelogin_server_version(),
+                encryption: .Some(value),
+                instance_matches: .Some(true),
+                fed_auth_required: .Some(true),
+            }
+            let err = prelogin_validate_error(.Mandatory, base_req, bad_resp)
+            if value is .Off || value is .NotSupported {
+                assert err.kind == .InsecureServerEncryption
+            } else {
+                assert err.kind == .UnsupportedClientCertificate
+            }
+            assert err.at == 0
+        }
+        let missing_enc = Response {
+            version: prelogin_server_version(),
+            instance_matches: .Some(true),
+            fed_auth_required: .Some(true),
+        }
+        assert prelogin_validate_error(.Mandatory, base_req, missing_enc).kind == .InsecureServerEncryption
+
+        // Client must explicitly request full encryption in Mandatory mode.
+        let bad_req = base_req
+        bad_req.encryption = .Some(.Off)
+        assert prelogin_validate_error(.Mandatory, bad_req, base_resp).kind == .InsecureClientEncryption
+        bad_req.encryption = .Some(.NotSupported)
+        assert prelogin_validate_error(.Mandatory, bad_req, base_resp).kind == .InsecureClientEncryption
+        bad_req.encryption = .None
+        assert prelogin_validate_error(.Mandatory, bad_req, base_resp).kind == .InsecureClientEncryption
+        bad_req.encryption = .Some(.ClientCertOff)
+        assert prelogin_validate_error(.Mandatory, bad_req, base_resp).kind == .UnsupportedClientCertificate
+
+        let no_fed = base_req
+        no_fed.fed_auth_required = false
+        assert prelogin_validate_error(.Mandatory, no_fed, base_resp).kind == .MissingFedAuthRequired
+
+        let rejected_inst = Response {
+            version: prelogin_server_version(),
+            encryption: .Some(.On),
+            instance_matches: .Some(false),
+            fed_auth_required: .Some(true),
+        }
+        assert prelogin_validate_error(.Mandatory, base_req, rejected_inst).kind == .InstanceRejected
+
+        let not_required = Response {
+            version: prelogin_server_version(),
+            encryption: .Some(.On),
+            instance_matches: .Some(true),
+            fed_auth_required: .Some(false),
+        }
+        let sess2 = validate_fabric_entra(.Mandatory, base_req, not_required)?
+        assert !sess2.fed_auth_echo
+        assert !Response { fed_auth_required: .Some(false) }.fed_auth_echo()
+        assert !Response { fed_auth_required: .None }.fed_auth_echo()
+
+        let short_req = base_req
+        short_req.nonce = .Some(prelogin_pattern(31, 1))
+        assert prelogin_validate_error(.Mandatory, short_req, base_resp) == PreloginError {
+            kind: .InvalidNonceLength { length: 31 }, at: 0,
+        }
+        let short_resp = base_resp
+        short_resp.nonce = .Some(prelogin_pattern(31, 1))
+        assert prelogin_validate_error(.Mandatory, base_req, short_resp) == PreloginError {
+            kind: .InvalidNonceLength { length: 31 }, at: 0,
+        }
+    }
+}
+
+test "malformed PRELOGIN fixtures fail with explicit structural errors" {
+    provide { std.sys.Host } {
+        let missing = read_prelogin_fixture("malformed_prelogin_missing_terminator.hex")?
+        assert prelogin_request_error(missing.view_of()) == PreloginError {
+            kind: .MissingTerminator { at: 5 }, at: 5,
+        }
+        let truncated = read_prelogin_fixture("malformed_prelogin_truncated_header.hex")?
+        assert prelogin_request_error(truncated.view_of()) == PreloginError {
+            kind: .TruncatedOptionHeader { at: 0, remaining: 4 }, at: 0,
+        }
+        let not_first = read_prelogin_fixture("malformed_prelogin_version_not_first.hex")?
+        assert prelogin_request_error(not_first.view_of()) == PreloginError {
+            kind: .VersionNotFirst { token: 1 }, at: 0,
+        }
+        let duplicate = read_prelogin_fixture("malformed_prelogin_duplicate.hex")?
+        assert prelogin_request_error(duplicate.view_of()) == PreloginError {
+            kind: .DuplicateOption { token: 0 }, at: 5,
+        }
+        let beyond = read_prelogin_fixture("malformed_prelogin_offset_beyond.hex")?
+        assert prelogin_request_error(beyond.view_of()) == PreloginError {
+            kind: .OptionOutOfBounds { token: 0, offset: 65535, length: 6, total: 6 }, at: 0,
+        }
+        let in_header = read_prelogin_fixture("malformed_prelogin_offset_header.hex")?
+        assert prelogin_request_error(in_header.view_of()) == PreloginError {
+            kind: .OptionInHeader { token: 0, offset: 2, table_len: 6 }, at: 0,
+        }
+        let overlap = read_prelogin_fixture("malformed_prelogin_overlap.hex")?
+        assert prelogin_request_error(overlap.view_of()) == PreloginError {
+            kind: .OverlappingOptions { token: 1 }, at: 5,
+        }
+        let trailing = read_prelogin_fixture("malformed_prelogin_trailing.hex")?
+        assert prelogin_request_error(trailing.view_of()) == PreloginError {
+            kind: .UndescribedData { at: 12 }, at: 12,
+        }
+        for name in [
+            "malformed_prelogin_missing_terminator.hex",
+            "malformed_prelogin_truncated_header.hex",
+            "malformed_prelogin_version_not_first.hex",
+            "malformed_prelogin_duplicate.hex",
+            "malformed_prelogin_offset_beyond.hex",
+            "malformed_prelogin_offset_header.hex",
+            "malformed_prelogin_overlap.hex",
+            "malformed_prelogin_trailing.hex",
+        ] {
+            let bytes = read_prelogin_fixture(name)?
+            let _ = prelogin_response_error(bytes.view_of())
+        }
+        assert prelogin_request_error([]) == PreloginError { kind: .Empty, at: 0 }
+        let only_term = [0xFFu8]
+        assert prelogin_request_error(only_term) == PreloginError { kind: .MissingVersion { at: 0 }, at: 0 }
+    }
+}
+
+test "PRELOGIN option lengths and values are validated strictly" {
+    let bad_version = prelogin_one_option(OPTION_VERSION, [1, 2, 3, 4, 5])
+    assert prelogin_request_error(bad_version.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 0, length: 5, expected: 6 }, at: 0,
+    }
+
+    let bad_enc_len = prelogin_two_options(OPTION_ENCRYPTION, [1, 2])
+    assert prelogin_request_error(bad_enc_len.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 1, length: 2, expected: 1 }, at: 5,
+    }
+    for code in [4u8, 0x20, 0x7F, 0x82, 0xFF] {
+        let bad_enc = prelogin_two_options(OPTION_ENCRYPTION, [code])
+        assert prelogin_request_error(bad_enc.view_of()) == PreloginError {
+            kind: .InvalidEncryption { value: code }, at: 17,
+        }
+        assert prelogin_response_error(bad_enc.view_of()) == PreloginError {
+            kind: .InvalidEncryption { value: code }, at: 17,
+        }
+    }
+
+    let no_nul = prelogin_two_options(OPTION_INSTOPT, [0x41])
+    assert prelogin_request_error(no_nul.view_of()) == PreloginError {
+        kind: .InstanceMissingNul { length: 1 }, at: 5,
+    }
+    let extra_after_nul = prelogin_two_options(OPTION_INSTOPT, [0x41, 0x00, 0x42])
+    assert prelogin_request_error(extra_after_nul.view_of()) == PreloginError {
+        kind: .InstanceInvalidTerminator { at: 19 }, at: 19,
+    }
+    let bad_inst_resp = prelogin_two_options(OPTION_INSTOPT, [2])
+    assert prelogin_response_error(bad_inst_resp.view_of()) == PreloginError {
+        kind: .InvalidInstanceResult { value: 2 }, at: 17,
+    }
+    let long_inst_resp = prelogin_two_options(OPTION_INSTOPT, [0, 0])
+    assert prelogin_response_error(long_inst_resp.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 2, length: 2, expected: 1 }, at: 5,
+    }
+
+    let bad_thread_req = prelogin_two_options(OPTION_THREADID, [1, 2])
+    assert prelogin_request_error(bad_thread_req.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 3, length: 2, expected: 4 }, at: 5,
+    }
+    let bad_thread_resp = prelogin_two_options(OPTION_THREADID, [1, 2])
+    assert prelogin_response_error(bad_thread_resp.view_of()) == PreloginError {
+        kind: .InvalidThreadIdLength { length: 2 }, at: 5,
+    }
+
+    for value in [2u8, 0xFF] {
+        let bad_mars = prelogin_two_options(OPTION_MARS, [value])
+        assert prelogin_request_error(bad_mars.view_of()) == PreloginError {
+            kind: .InvalidMars { value }, at: 17,
+        }
+        assert prelogin_response_error(bad_mars.view_of()) == PreloginError {
+            kind: .InvalidMars { value }, at: 17,
+        }
+    }
+
+    let short_trace = prelogin_two_options(OPTION_TRACEID, prelogin_pattern(35, 0))
+    assert prelogin_request_error(short_trace.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 5, length: 35, expected: 36 }, at: 5,
+    }
+    let long_trace = prelogin_two_options(OPTION_TRACEID, prelogin_pattern(37, 0))
+    assert prelogin_response_error(long_trace.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 5, length: 37, expected: 36 }, at: 5,
+    }
+
+    let fed_zero_req = prelogin_two_options(OPTION_FEDAUTHREQUIRED, [0])
+    assert prelogin_request_error(fed_zero_req.view_of()) == PreloginError {
+        kind: .FedAuthRequestNotOne { value: 0 }, at: 17,
+    }
+    let fed_bad_resp = prelogin_two_options(OPTION_FEDAUTHREQUIRED, [2])
+    assert prelogin_response_error(fed_bad_resp.view_of()) == PreloginError {
+        kind: .InvalidFedAuthRequired { value: 2 }, at: 17,
+    }
+    let fed_long_req = prelogin_two_options(OPTION_FEDAUTHREQUIRED, [1, 1])
+    assert prelogin_request_error(fed_long_req.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 6, length: 2, expected: 1 }, at: 5,
+    }
+
+    let short_nonce = prelogin_two_options(OPTION_NONCEOPT, prelogin_pattern(31, 0))
+    assert prelogin_request_error(short_nonce.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 7, length: 31, expected: 32 }, at: 5,
+    }
+    let long_nonce = prelogin_two_options(OPTION_NONCEOPT, prelogin_pattern(33, 0))
+    assert prelogin_response_error(long_nonce.view_of()) == PreloginError {
+        kind: .InvalidOptionLength { token: 7, length: 33, expected: 32 }, at: 5,
+    }
+}
+
+test "option data ordering, unknown extensions and encoder validation are strict" {
+    // Two options whose data blobs are in the opposite order from the directory.
+    let out_of_order = [0u8,
+        0x00, 0x0C, 0x00, 0x06,
+        0x01, 0x00, 0x0B, 0x00, 0x01,
+        0xFF,
+        0x01,
+        0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+    let req = decode_request(out_of_order)?
+    assert req.version == PreloginVersion { major: 9, minor: 0, build: 0, subbuild: 0 }
+    assert req.encryption == .Some(.On)
+    let resp = decode_response(out_of_order)?
+    assert resp.encryption == .Some(.On)
+    assert resp.instance_matches is .None
+
+    let unknown_req = Request {
+        version: CLIENT_VERSION,
+        encryption: .Some(.On),
+        instance: [],
+        thread_id: .Some(1u32),
+        mars: .Some(false),
+        trace_id: .None,
+        fed_auth_required: true,
+        nonce: .None,
+        unknown: [RawOption { token: 0x10, data: [0xCAu8, 0xFE] }],
+    }
+    let encoded = encode_request(unknown_req)?
+    let decoded = decode_request(encoded.view_of())?
+    assert decoded.unknown.len() == 1
+    assert decoded.unknown[0].token == 0x10
+    assert decoded.unknown[0].data == [0xCAu8, 0xFE]
+    assert decode_request(encode_request(decoded)?)?.unknown[0].data == [0xCAu8, 0xFE]
+
+    let duplicate_unknown = Request {
+        unknown: [
+            RawOption { token: 0x10, data: [1u8] },
+            RawOption { token: 0x10, data: [2u8] },
+        ],
+    }
+    assert prelogin_encode_request_error(duplicate_unknown) == PreloginError {
+        kind: .DuplicateOption { token: 0x10 }, at: 0,
+    }
+    for token in [0u8, 1, 7, 0xFF] {
+        let reserved = Request { unknown: [RawOption { token, data: [] }] }
+        assert prelogin_encode_request_error(reserved) == PreloginError {
+            kind: .ReservedOptionToken { token }, at: 0,
+        }
+    }
+    let bad_nonce_req = Request { nonce: .Some(prelogin_pattern(31, 0)) }
+    assert prelogin_encode_request_error(bad_nonce_req) == PreloginError {
+        kind: .InvalidNonceLength { length: 31 }, at: 0,
+    }
+    let nul_instance = Request { instance: [0x41u8, 0x00, 0x42] }
+    assert prelogin_encode_request_error(nul_instance) == PreloginError {
+        kind: .InstanceInvalidTerminator { at: 1 }, at: 1,
+    }
+    let bad_nonce_resp = Response { nonce: .Some(prelogin_pattern(33, 0)) }
+    assert prelogin_encode_response_error(bad_nonce_resp) == PreloginError {
+        kind: .InvalidNonceLength { length: 33 }, at: 0,
+    }
+    let reserved_resp = Response { unknown: [RawOption { token: 0xFF, data: [] }] }
+    assert prelogin_encode_response_error(reserved_resp) == PreloginError {
+        kind: .ReservedOptionToken { token: 0xFF }, at: 0,
+    }
+
+    let huge: Vec<u8> = []
+    for _ in 0..MAX_PRELOGIN_BYTES { huge.push(0x41u8) }
+    let too_large = Request {
+        version: CLIENT_VERSION,
+        encryption: .None,
+        instance: huge,
+        thread_id: .None,
+        mars: .None,
+        trace_id: .None,
+        fed_auth_required: false,
+        nonce: .None,
+        unknown: [],
+    }
+    assert prelogin_encode_request_error(too_large) == PreloginError {
+        kind: .TooLarge { bytes: 65553, limit: MAX_PRELOGIN_BYTES }, at: 0,
+    }
+
+    // Encryption codecs cover every defined value and refuse undefined bytes.
+    let defined = [
+        (Encryption.Off, 0x00u8),
+        (Encryption.On, 0x01),
+        (Encryption.NotSupported, 0x02),
+        (Encryption.Required, 0x03),
+        (Encryption.ClientCertOff, 0x80),
+        (Encryption.ClientCertOn, 0x81),
+        (Encryption.ClientCertRequired, 0x83),
+    ]
+    for i in 0..defined.len() {
+        let e = defined[i].0
+        assert e.code() == defined[i].1
+        assert Encryption.from_code(defined[i].1) == .Some(e)
+    }
+    assert Encryption.On.encrypts_full_connection()
+    assert Encryption.Required.encrypts_full_connection()
+    assert Encryption.ClientCertOn.encrypts_full_connection()
+    assert Encryption.ClientCertRequired.encrypts_full_connection()
+    assert !Encryption.Off.encrypts_full_connection()
+    assert !Encryption.NotSupported.encrypts_full_connection()
+    assert !Encryption.ClientCertOff.encrypts_full_connection()
+    assert Encryption.ClientCertOff.is_client_cert()
+    assert !Encryption.On.is_client_cert()
+    for code in [4u8, 0x20, 0x7F, 0x82, 0xFF] {
+        assert Encryption.from_code(code) is .None
+    }
+}
+
+test "response optional fields round trip through canonical encoder" {
+    let trace = TraceId {
+        connection_id: [0x11u8, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20],
+        activity_id: [0x21u8, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30],
+        sequence: 0xA1B2C3D4u32,
+    }
+    let resp = Response {
+        version: PreloginVersion { major: 15, minor: 0, build: 4321, subbuild: 7 },
+        encryption: .Some(.Required),
+        instance_matches: .Some(true),
+        thread_id: .Some(0x0A0B0C0Du32),
+        mars: .Some(true),
+        trace_id: .Some(trace),
+        fed_auth_required: .Some(false),
+        nonce: .Some(prelogin_pattern(32, 0x80)),
+        unknown: [RawOption { token: 0x20, data: [1u8, 2, 3] }],
+    }
+    let encoded = encode_response(resp)?
+    let decoded = decode_response(encoded.view_of())?
+    assert decoded == resp
+    assert decoded.version == PreloginVersion { major: 15, minor: 0, build: 4321, subbuild: 7 }
+    assert decoded.thread_id == .Some(0x0A0B0C0Du32)
+    assert decoded.trace_id == .Some(trace)
+    assert decoded.fed_auth_required == .Some(false)
+    assert !decoded.fed_auth_echo()
+    assert decoded.nonce == .Some(prelogin_pattern(32, 0x80))
+    assert decoded.unknown[0].token == 0x20
+    assert decoded.unknown[0].data == [1u8, 2, 3]
+}

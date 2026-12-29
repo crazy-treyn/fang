@@ -1,0 +1,9 @@
+/// Pure-Blood shared foundation for fang database and warehouse drivers.
+///
+/// Provides dialects, redacted diagnostics, caller-configurable limits, and
+/// column/value descriptors. It has no host capabilities and no FFI.
+Package {
+    name: "fang.core"
+    version: "0.1.0"
+    caps: []
+}

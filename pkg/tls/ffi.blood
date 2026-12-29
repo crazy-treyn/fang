@@ -1,0 +1,107 @@
+/// Explicit OpenSSL FFI boundary for fang.tls.
+namespace fang.tls
+
+/// Root tests and consumers provide this service. Direct dependencies need
+/// `allow_ffi: true` and `caps: [.Clock, .Net]`; indirect dependencies need
+/// a matching root `Grant { via: [..., "fang.tls"], caps: [.Clock, .Net], allow_ffi: true }`.
+pub extern service FangTls {
+    @target(os: "windows")
+    fn duplicate_socket(socket: u64) -> u64 = "fang_tls_duplicate_socket"
+
+    fn connect(
+        raw_fd: u64,
+        host: [u8],
+        ca_pem: [u8],
+        alpn: [u8],
+        handshake_timeout_ms: u64,
+        io_timeout_ms: u64,
+        mut err: [u8],
+        mut err_kind: [u8],
+    ) -> u64 = "fang_tls_connect"
+
+    fn upgrade(
+        handle: u64,
+        host: [u8],
+        ca_pem: [u8],
+        alpn: [u8],
+        handshake_timeout_ms: u64,
+        io_timeout_ms: u64,
+        mut err: [u8],
+        mut err_kind: [u8],
+    ) -> u64 = "fang_tls_upgrade"
+
+    fn tcp_open(
+        raw_fd: u64,
+        io_timeout_ms: u64,
+        mut err: [u8],
+        mut err_kind: [u8],
+    ) -> u64 = "fang_tls_tcp_open"
+
+    fn tcp_read_exact(
+        handle: u64,
+        mut out: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_tcp_read_exact"
+
+    fn tcp_read_some_within(
+        handle: u64,
+        limit_ms: u64,
+        mut out: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_tcp_read_some_within"
+
+    fn tcp_write_all(
+        handle: u64,
+        data: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_tcp_write_all"
+
+    fn tcp_close(handle: u64) -> i64 = "fang_tls_tcp_close"
+
+    fn read_exact(
+        handle: u64,
+        mut out: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_read_exact"
+
+    fn read_some_within(
+        handle: u64,
+        limit_ms: u64,
+        mut out: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_read_some_within"
+
+    fn write_all(
+        handle: u64,
+        data: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_write_all"
+
+    fn close(handle: u64) -> i64 = "fang_tls_close"
+
+    fn rs256_sign(
+        key_pem: [u8],
+        message: [u8],
+        mut out: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_rs256_sign"
+
+    fn rs256_verify(
+        pub_pem: [u8],
+        message: [u8],
+        signature: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_rs256_verify"
+
+    fn sha256(
+        data: [u8],
+        mut out: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_sha256"
+
+    fn rsa_public_key_der(
+        key_pem: [u8],
+        mut out: [u8],
+        mut err: [u8],
+    ) -> i64 = "fang_tls_rsa_public_key_der"
+}

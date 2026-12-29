@@ -1,0 +1,100 @@
+/// OpenSSL-backed RS256 signing/verification and SHA-256 helpers.
+namespace fang.tls
+
+priv const CRYPTO_ERR_CAP: u64 = 1024u64
+priv const RSA_SIGNATURE_CAP: u64 = 2048u64
+priv const RSA_SPKI_CAP: u64 = 8192u64
+
+priv fn crypto_err_buffer() -> Vec<u8> {
+    std.bytes.Bytes.zeroed(CRYPTO_ERR_CAP).into_vec()
+}
+
+/// Sign `message` with an RSA PKCS#8/PKCS#1 PEM private key using RS256
+/// (EVP_DigestSign with SHA-256 and PKCS#1 v1.5). Returns raw signature bytes.
+pub fn rs256_sign(private_key_pem: [u8], message: [u8]) -> Vec<u8>
+    needs { FangTls } fails { Error } {
+    if private_key_pem.len() == 0u64 {
+        fail Error { kind: .Invalid, message: "RSA private key PEM is empty" }
+    }
+    let out = std.bytes.Bytes.zeroed(RSA_SIGNATURE_CAP)
+    let err = crypto_err_buffer()
+    let status = FangTls.rs256_sign(
+        private_key_pem,
+        message,
+        mut out.slice_mut(0u64, RSA_SIGNATURE_CAP),
+        mut err,
+    )
+    if status < 0i64 {
+        fail status_error(status, err)
+    }
+    let n = status.to_u64()
+    if n == 0u64 || n > RSA_SIGNATURE_CAP {
+        fail Error { kind: .Crypto, message: "RS256 signing produced no signature" }
+    }
+    let result = std.bytes.Bytes.with_capacity(n)
+    result.push_bytes(out.view_range(0u64, n))
+    result.into_vec()
+}
+
+/// Verify an RS256 signature with an RSA PEM public key. Returns true for a
+/// valid signature; false for a well-formed but invalid signature; an error
+/// for malformed keys/arguments.
+pub fn rs256_verify(public_key_pem: [u8], message: [u8], signature: [u8]) -> bool
+    needs { FangTls } fails { Error } {
+    if public_key_pem.len() == 0u64 {
+        fail Error { kind: .Invalid, message: "RSA public key PEM is empty" }
+    }
+    if signature.len() == 0u64 {
+        return false
+    }
+    let err = crypto_err_buffer()
+    let status = FangTls.rs256_verify(public_key_pem, message, signature, mut err)
+    if status < 0i64 {
+        fail status_error(status, err)
+    }
+    status == 1i64
+}
+
+/// Raw SHA-256 digest (32 bytes).
+pub fn sha256(data: [u8]) -> Vec<u8> needs { FangTls } fails { Error } {
+    let out = std.bytes.Bytes.zeroed(32u64)
+    let err = crypto_err_buffer()
+    let status = FangTls.sha256(data, mut out.slice_mut(0u64, 32u64), mut err)
+    if status < 0i64 {
+        fail status_error(status, err)
+    }
+    if status != 32i64 {
+        fail Error { kind: .Crypto, message: "SHA-256 returned an unexpected length" }
+    }
+    out.into_vec()
+}
+
+/// SubjectPublicKeyInfo DER encoding of an RSA private key's public part.
+pub fn rsa_public_key_der(private_key_pem: [u8]) -> Vec<u8> needs { FangTls } fails { Error } {
+    if private_key_pem.len() == 0u64 {
+        fail Error { kind: .Invalid, message: "RSA private key PEM is empty" }
+    }
+    let out = std.bytes.Bytes.zeroed(RSA_SPKI_CAP)
+    let err = crypto_err_buffer()
+    let status = FangTls.rsa_public_key_der(
+        private_key_pem,
+        mut out.slice_mut(0u64, RSA_SPKI_CAP),
+        mut err,
+    )
+    if status < 0i64 {
+        fail status_error(status, err)
+    }
+    let n = status.to_u64()
+    if n == 0u64 || n > RSA_SPKI_CAP {
+        fail Error { kind: .Crypto, message: "RSA public key DER returned an unexpected length" }
+    }
+    let result = std.bytes.Bytes.with_capacity(n)
+    result.push_bytes(out.view_range(0u64, n))
+    result.into_vec()
+}
+
+/// SHA-256 fingerprint of the SubjectPublicKeyInfo DER for an RSA private key.
+pub fn rsa_public_key_sha256(private_key_pem: [u8]) -> Vec<u8> needs { FangTls } fails { Error } {
+    let der = rsa_public_key_der(private_key_pem)?
+    sha256(der.view_of())?
+}

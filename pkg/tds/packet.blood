@@ -1,0 +1,154 @@
+/// Stateless TDS 7.x header and packet codecs, plus bounded message encoding.
+namespace fang.tds
+
+/// Validate a header against configured bounds and TDS Status rules.
+priv fn validate_header(h: Header, limits: Limits, first: bool) fails { Error } {
+    if h.length < HEADER_LEN {
+        fail Error { kind: .PacketTooShort { length: h.length }, at: 0 }
+    }
+    if h.length > limits.packet_size {
+        fail Error { kind: .PacketTooLong { length: h.length, limit: limits.packet_size }, at: 0 }
+    }
+    check_status(h.status, h.kind, first, limits)?
+}
+
+/// Decode the first 8 bytes of `src` as a TDS 7.x packet header and validate
+/// it as the first packet of a message. Extra bytes are ignored.
+pub fn decode_header(src: [u8], limits: Limits) -> Header fails { Error } {
+    decode_header_at(src, limits, true)?
+}
+
+/// Decode a header, with `first` controlling reset-bit placement validation.
+/// A later fragment's reset bits are ignored as MS-TDS 2.2.3.1.2 requires.
+priv fn decode_header_at(src: [u8], limits: Limits, first: bool) -> Header fails { Error } {
+    Limits.check(limits)?
+    if src.len() < HEADER_LEN {
+        fail Error { kind: .TruncatedHeader { got: src.len() }, at: 0 }
+    }
+    let code = src[0]
+    let kind = match PacketType.from_code(code) {
+        .Some(k) => k,
+        .None => fail Error { kind: .UnknownPacketType { code }, at: 0 },
+    }
+    let header = Header {
+        kind,
+        status: Status.from_byte(src[1]),
+        length: std.bytes.load_u16_be(src, 2).to_u64(),
+        spid: std.bytes.load_u16_be(src, 4),
+        packet_id: src[6],
+        window: src[7],
+    }
+    validate_header(header, limits, first)?
+    header
+}
+
+/// Encode a validated packet header as exactly 8 bytes.
+pub fn encode_header(h: Header, limits: Limits) -> Vec<u8> fails { Error } {
+    Limits.check(limits)?
+    validate_header(h, limits, true)?
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN)
+    append_header(mut out, h)
+    out.into_vec()
+}
+
+priv fn append_header(mut out: std.bytes.Bytes, h: Header) {
+    out.push_byte(h.kind.code())
+    out.push_byte(Status.to_byte(h.status))
+    out.push_u16_be(h.length.to_u16())
+    out.push_u16_be(h.spid)
+    out.push_byte(h.packet_id)
+    out.push_byte(h.window)
+}
+
+/// Decode exactly one complete packet from `src`. A short, long, or trailing
+/// slice is an explicit error; use `Decoder` for incremental stream input.
+pub fn decode_packet(src: [u8], limits: Limits) -> Packet fails { Error } {
+    let header = decode_header(src, limits)?
+    if src.len() < header.length {
+        fail Error { kind: .TruncatedPacket { declared: header.length, got: src.len() }, at: 0 }
+    }
+    if src.len() > header.length {
+        fail Error { kind: .TrailingBytes { expected: header.length, got: src.len() }, at: header.length }
+    }
+    let payload = std.bytes.Bytes.with_capacity(header.length - HEADER_LEN)
+    payload.push_bytes(src[HEADER_LEN..header.length])
+    Packet { header, payload: payload.into_vec() }
+}
+
+/// Encode one packet with caller-supplied Status, SPID, PacketID and Window.
+/// TDS 7.3+ non-final packets must fill the negotiated packet size.
+pub fn encode_packet(kind: PacketType, options: PacketOptions, payload: [u8], limits: Limits) -> Vec<u8> fails { Error } {
+    Limits.check(limits)?
+    let limit = std.num.min(MAX_PACKET_SIZE, limits.packet_size)
+    if payload.len() > limit - HEADER_LEN {
+        let length = if payload.len() > std.u64.MAX - HEADER_LEN { std.u64.MAX } else { HEADER_LEN + payload.len() }
+        fail Error { kind: .PacketTooLong { length, limit }, at: 0 }
+    }
+    let length = HEADER_LEN + payload.len()
+    let header = Header {
+        kind,
+        status: options.status,
+        length,
+        spid: options.spid,
+        packet_id: options.packet_id,
+        window: options.window,
+    }
+    validate_header(header, limits, true)?
+    if !header.status.eom && requires_full_nonfinal(limits.version) && length != limits.packet_size {
+        fail Error { kind: .NonFinalPacketNotFull { length, packet_size: limits.packet_size }, at: 0 }
+    }
+    let out = std.bytes.Bytes.with_capacity(length)
+    append_header(mut out, header)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Encode `payload` as one EOM-delimited TDS message, splitting at
+/// `limits.packet_size` including each 8-byte header. Every non-final packet is
+/// full; PacketID starts at `options.packet_id` and increments modulo 256.
+/// The payload ceiling, packet-count ceiling and negotiated size are enforced
+/// before allocation beyond the bounded output.
+pub fn encode_message(kind: PacketType, payload: [u8], options: MessageOptions, limits: Limits) -> Vec<u8> fails { Error } {
+    Limits.check(limits)?
+    if payload.len() > limits.max_message_bytes {
+        fail Error { kind: .PayloadTooLarge { bytes: payload.len(), limit: limits.max_message_bytes }, at: 0 }
+    }
+    let capacity = limits.packet_size - HEADER_LEN
+    let packets = if payload.len() == 0 { 1 } else { (payload.len() - 1) / capacity + 1 }
+    if packets > limits.max_packets_per_message {
+        fail Error { kind: .TooManyPackets { packets, limit: limits.max_packets_per_message }, at: 0 }
+    }
+    let out = std.bytes.Bytes.with_capacity(payload.len() + packets * HEADER_LEN)
+    let at: u64 = 0
+    let made: u64 = 0
+    let packet_id = options.packet_id
+    while at < payload.len() || made == 0 {
+        let remaining = payload.len() - at
+        let take = std.num.min(remaining, capacity)
+        at += take
+        let last = at >= payload.len()
+        let status = Status {
+            eom: last,
+            ignore_event: last && options.ignore_event,
+            reset_connection: made == 0 && options.reset_connection,
+            reset_skip_tran: made == 0 && options.reset_skip_tran,
+        }
+        let header = Header {
+            kind,
+            status,
+            length: HEADER_LEN + take,
+            spid: options.spid,
+            packet_id,
+            window: 0,
+        }
+        validate_header(header, limits, true)?
+        if !last && requires_full_nonfinal(limits.version) && header.length != limits.packet_size {
+            fail Error { kind: .NonFinalPacketNotFull { length: header.length, packet_size: limits.packet_size }, at: 0 }
+        }
+        append_header(mut out, header)
+        out.push_bytes(payload[at - take..at])
+        made += 1
+        packet_id = packet_id.wrapping_add(1)
+    }
+    out.into_vec()
+}

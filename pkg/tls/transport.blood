@@ -1,0 +1,552 @@
+/// Verified TLS-first connections, TDS 7.4 upgrade streams and raw TCP streams.
+namespace fang.tls
+
+/// Standard ALPN identifiers.
+pub const ALPN_TDS: str = "tds/8.0"
+pub const ALPN: str = "tds/8.0"
+pub const HTTPS_ALPN: str = "http/1.1"
+
+/// Defaults and upper bounds for deadlines and explicit CA bundles.
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000u64
+pub const DEFAULT_IO_TIMEOUT_MS: u64 = 30_000u64
+pub const MAX_TIMEOUT_MS: u64 = 86_400_000u64
+pub const MAX_CA_BYTES: u64 = 4_194_304u64
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 16_777_216u64
+
+/// Transport deadlines. Both values must be in `1..=MAX_TIMEOUT_MS`.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    pub io_timeout_ms: u64 = DEFAULT_IO_TIMEOUT_MS
+}
+
+/// Transport failure taxonomy. Every path fails closed.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Invalid
+    Dns
+    Connect
+    Timeout
+    Tls
+    Protocol
+    Closed
+    Io
+    Crypto
+    LimitExceeded
+}
+
+/// Transport failure with a bounded, non-secret diagnostic message.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+/// Established verified TLS connection (TLS-first or upgraded from a TcpStream).
+///
+/// Linear: consume with [[Connection.close]]. Fatal I/O/TLS failures release
+/// the session and descriptor immediately; `close` afterwards only frees the
+/// handle.
+pub linear struct Connection {
+    priv handle: u64
+}
+
+/// Raw TCP stream for cleartext TDS PRELOGIN or local plaintext HTTP tests.
+///
+/// Linear: consume with [[TcpStream.close]] or transfer ownership through
+/// [[upgrade_to_tls]] / [[upgrade_to_tls_with_ca]].
+pub linear struct TcpStream {
+    priv handle: u64
+}
+
+priv const ERR_CAP: u64 = 1024u64
+
+priv fn error_buffer() -> Vec<u8> {
+    std.bytes.Bytes.zeroed(ERR_CAP).into_vec()
+}
+
+priv fn error_text(err: [u8]) -> str {
+    let end: u64 = err.len()
+    for i in 0..err.len() {
+        if err[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    if end == 0u64 { return "TLS transport error" }
+    std.text.from_utf8_slice(err[0..end]) ?? "TLS transport error"
+}
+
+priv fn error_from_code(code: u8, err: [u8]) -> Error {
+    let kind: ErrorKind = match code {
+        1u8 => .Invalid
+        2u8 => .Timeout
+        3u8 => .Closed
+        4u8 => .Tls
+        5u8 => .Protocol
+        6u8 => .Io
+        7u8 => .Io
+        8u8 => .Crypto
+        _ => .Io
+    }
+    Error { kind, message: error_text(err) }
+}
+
+priv fn status_error(status: i64, err: [u8]) -> Error {
+    let code = (0i64 - status).to_u8()
+    error_from_code(code, err)
+}
+
+priv fn deadline_after_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let budget = ms * 1_000_000u64
+    if budget > std.u64.MAX - now { return std.u64.MAX }
+    now + budget
+}
+
+priv fn remaining_ms(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline_ns == std.u64.MAX { return .Some(MAX_TIMEOUT_MS) }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return .None }
+    let rem_ns = deadline_ns - now
+    .Some((rem_ns - 1u64) / 1_000_000u64 + 1u64)
+}
+
+priv fn ms_to_timespec(ms: u64) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (ms / 1000u64).to_i64(),
+        nsec: ((ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+}
+
+priv fn is_dns_label_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+/// Validate a DNS hostname for SNI and SAN verification. IP literals, ports,
+/// schemes and spaces are refused; there is no hostname-override parameter.
+priv fn validate_dns_host(host: str) -> Option<Error> {
+    if host.len() == 0u64 || host.len() > 253u64 {
+        return .Some(Error { kind: .Invalid, message: "host must be a DNS name of 1..=253 bytes" })
+    }
+    let labels = host.split(".")
+    if labels.len() == 0u64 {
+        return .Some(Error { kind: .Invalid, message: "host must be a DNS name" })
+    }
+    let all_numeric = true
+    for label in labels {
+        if label.len() == 0u64 || label.len() > 63u64 {
+            return .Some(Error { kind: .Invalid, message: "host has an empty or oversized DNS label" })
+        }
+        let bytes = std.bytes.of_str(label)
+        if bytes[0u64] == '-' || bytes[bytes.len() - 1u64] == '-' {
+            return .Some(Error { kind: .Invalid, message: "host DNS label cannot start or end with '-'" })
+        }
+        let label_numeric = true
+        for b in bytes {
+            if !is_dns_label_byte(b) {
+                return .Some(Error { kind: .Invalid, message: "host must be an ASCII DNS name" })
+            }
+            if b < '0' || b > '9' {
+                label_numeric = false
+            }
+        }
+        if !label_numeric {
+            all_numeric = false
+        }
+    }
+    if all_numeric {
+        return .Some(Error { kind: .Invalid, message: "IP-literal hosts require a DNS certificate name for SNI" })
+    }
+    .None
+}
+
+/// Validate a host accepted by raw TCP dialing (DNS name or IP literal).
+priv fn validate_dial_host(host: str) -> Option<Error> {
+    if host.len() == 0u64 || host.len() > 253u64 {
+        return .Some(Error { kind: .Invalid, message: "host must be 1..=253 bytes" })
+    }
+    for b in std.bytes.of_str(host) {
+        if b <= 0x20u8 || b >= 0x7fu8 || b == '/' || b == '\\' || b == '@' || b == '['
+            || b == ']' || b == '%' || b == '?' || b == '#' || b == '"' || b == '\''
+        {
+            return .Some(Error { kind: .Invalid, message: "host contains invalid characters" })
+        }
+    }
+    .None
+}
+
+priv fn validate_options(options: Options) -> Option<Error> {
+    if options.connect_timeout_ms == 0u64 || options.connect_timeout_ms > MAX_TIMEOUT_MS {
+        return .Some(Error { kind: .Invalid, message: "connect_timeout_ms must be in 1..=86400000" })
+    }
+    if options.io_timeout_ms == 0u64 || options.io_timeout_ms > MAX_TIMEOUT_MS {
+        return .Some(Error { kind: .Invalid, message: "io_timeout_ms must be in 1..=86400000" })
+    }
+    .None
+}
+
+priv fn validate_alpn(alpn: str) -> Option<Error> {
+    if alpn.len() > 255u64 {
+        return .Some(Error { kind: .Invalid, message: "ALPN protocol name must be at most 255 bytes" })
+    }
+    .None
+}
+
+priv fn fail_option(problem: Option<Error>) fails { Error } {
+    match problem {
+        .Some(e) => fail Error { kind: e.kind, message: e.message.clone() },
+        .None => (),
+    }
+}
+
+priv fn check_tls_args(
+    host: str,
+    alpn: str,
+    ca_len: u64,
+    options: Options,
+) -> Option<Error> {
+    match validate_options(options) {
+        .Some(e) => return .Some(e),
+        .None => (),
+    }
+    match validate_dns_host(host) {
+        .Some(e) => return .Some(e),
+        .None => (),
+    }
+    match validate_alpn(alpn) {
+        .Some(e) => return .Some(e),
+        .None => (),
+    }
+    if ca_len > MAX_CA_BYTES {
+        return .Some(Error { kind: .Invalid, message: "explicit CA PEM bundle exceeds 4 MiB" })
+    }
+    .None
+}
+
+priv fn dial_tcp_fd(
+    host: str,
+    port: u16,
+    deadline_ns: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let addrs: Vec<str> = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        e => fail Error { kind: .Dns, message: "DNS lookup failed" },
+    }
+    if addrs.len() == 0u64 {
+        fail Error { kind: .Dns, message: "DNS lookup returned no addresses" }
+    }
+    let targets: Vec<std.sys.SocketAddr> = try {
+        std.sys.SocketAddr.from_dns(addrs, port)?
+    } catch {
+        e => fail Error { kind: .Dns, message: "DNS address conversion failed" },
+    }
+    if targets.len() == 0u64 {
+        fail Error { kind: .Dns, message: "DNS lookup returned no usable addresses" }
+    }
+    for i in 0..targets.len() {
+        let rem_ms = match remaining_ms(deadline_ns) {
+            .Some(ms) => ms,
+            .None => fail Error { kind: .Timeout, message: "connect timed out" },
+        }
+        let dialed: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(targets[i], .Some(ms_to_timespec(rem_ms)))?)
+        } catch {
+            e => .Err(e),
+        }
+        match move dialed {
+            .Ok(fd) => return fd,
+            .Err(_) => (),
+        }
+    }
+    fail Error { kind: .Connect, message: "TCP connection failed" }
+}
+
+priv fn fd_to_raw(move fd: std.os.Fd) -> u64 needs { FangTls, std.sys.Net } fails { Error } {
+    if std.os.target() is .Windows {
+        let copy = std.os.with_win32_socket<u64>(fd.borrow(), |h: u64| -> u64 {
+            FangTls.duplicate_socket(h)
+        })
+        std.sys.Net.close_quiet(move fd)
+        let .Some(socket) = copy else {
+            fail Error { kind: .Connect, message: "invalid Windows socket" }
+        }
+        if socket == 18446744073709551615u64 {
+            fail Error { kind: .Connect, message: "failed to duplicate Windows socket" }
+        }
+        return socket
+    } else {
+        return std.os.into_raw(move fd).to_u64()
+    }
+}
+
+/// TLS-first verified connect with system trust roots and configurable ALPN
+/// (e.g. `ALPN_TDS`, `HTTPS_ALPN`, or `""` for none).
+pub fn connect_tls(
+    host: str,
+    port: u16,
+    alpn: str,
+    options: Options,
+) -> Connection
+    needs { FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { Error } {
+    let no_ca: [u8] = []
+    connect_tls_inner(host, port, alpn, no_ca, options)?
+}
+
+/// TLS-first verified connect with system roots and default deadlines.
+pub fn connect_tls_default(host: str, port: u16, alpn: str) -> Connection
+    needs { FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { Error } {
+    connect_tls(host, port, alpn, Options {})?
+}
+
+/// TLS-first verified connect with an explicit exclusive CA PEM bundle.
+pub fn connect_tls_with_ca(
+    host: str,
+    port: u16,
+    alpn: str,
+    ca_pem: [u8],
+    options: Options,
+) -> Connection
+    needs { FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { Error } {
+    if ca_pem.len() == 0u64 {
+        fail Error { kind: .Invalid, message: "explicit CA PEM bundle is empty" }
+    }
+    if ca_pem.len() > MAX_CA_BYTES {
+        fail Error { kind: .Invalid, message: "explicit CA PEM bundle exceeds 4 MiB" }
+    }
+    connect_tls_inner(host, port, alpn, ca_pem, options)?
+}
+
+priv fn connect_tls_inner(
+    host: str,
+    port: u16,
+    alpn: str,
+    ca_pem: [u8],
+    options: Options,
+) -> Connection
+    needs { FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { Error } {
+    fail_option(check_tls_args(host, alpn, ca_pem.len(), options))?
+    if port == 0u16 {
+        fail Error { kind: .Invalid, message: "port must be non-zero" }
+    }
+    let deadline_ns = deadline_after_ms(options.connect_timeout_ms)
+    let fd = dial_tcp_fd(host, port, deadline_ns)?
+    let rem_ms = match remaining_ms(deadline_ns) {
+        .Some(ms) => ms,
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error { kind: .Timeout, message: "TLS handshake timed out" }
+        },
+    }
+    let raw_fd = try {
+        fd_to_raw(move fd)?
+    } catch {
+        e => fail e,
+    }
+    let host_bytes = std.bytes.of_str(host)
+    let alpn_bytes = std.bytes.of_str(alpn)
+    let err = error_buffer()
+    let kind = std.bytes.Bytes.zeroed(1u64).into_vec()
+    let handle = FangTls.connect(
+        raw_fd,
+        host_bytes.view_of(),
+        ca_pem,
+        alpn_bytes.view_of(),
+        rem_ms,
+        options.io_timeout_ms,
+        mut err,
+        mut kind,
+    )
+    if handle == 0u64 {
+        fail error_from_code(kind[0u64], err)
+    }
+    Connection { handle }
+}
+
+/// Dial a raw TCP stream without TLS (for TDS 7.4 PRELOGIN before upgrade or
+/// explicit loopback plaintext testing).
+pub fn connect_tcp(host: str, port: u16, options: Options) -> TcpStream
+    needs { FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { Error } {
+    match validate_options(options) {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    match validate_dial_host(host) {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    if port == 0u16 {
+        fail Error { kind: .Invalid, message: "port must be non-zero" }
+    }
+    let deadline_ns = deadline_after_ms(options.connect_timeout_ms)
+    let fd = dial_tcp_fd(host, port, deadline_ns)?
+    let raw_fd = try {
+        fd_to_raw(move fd)?
+    } catch {
+        e => fail e,
+    }
+    let err = error_buffer()
+    let kind = std.bytes.Bytes.zeroed(1u64).into_vec()
+    let handle = FangTls.tcp_open(raw_fd, options.io_timeout_ms, mut err, mut kind)
+    if handle == 0u64 {
+        fail error_from_code(kind[0u64], err)
+    }
+    TcpStream { handle }
+}
+
+/// Upgrade an existing raw TCP stream (after cleartext TDS 7.4 PRELOGIN) to
+/// verified TLS. During the handshake, TLS records are encapsulated in TDS
+/// PRELOGIN (0x12) packets per MS-TDS 2.2.6.4; afterwards the stream switches
+/// to raw TLS. Consumes the TcpStream whether it succeeds or fails.
+pub fn upgrade_to_tls(
+    move stream: TcpStream,
+    host: str,
+    alpn: str,
+    options: Options,
+) -> Connection needs { FangTls } fails { Error } {
+    let no_ca: [u8] = []
+    upgrade_to_tls_inner(move stream, host, alpn, no_ca, options, false)?
+}
+
+/// Upgrade a raw TCP stream to verified TLS with an explicit exclusive CA.
+pub fn upgrade_to_tls_with_ca(
+    move stream: TcpStream,
+    host: str,
+    alpn: str,
+    ca_pem: [u8],
+    options: Options,
+) -> Connection needs { FangTls } fails { Error } {
+    upgrade_to_tls_inner(move stream, host, alpn, ca_pem, options, true)?
+}
+
+priv fn upgrade_to_tls_inner(
+    move stream: TcpStream,
+    host: str,
+    alpn: str,
+    ca_pem: [u8],
+    options: Options,
+    require_ca: bool,
+) -> Connection needs { FangTls } fails { Error } {
+    let TcpStream { handle } = move stream
+    let problem = check_tls_args(host, alpn, ca_pem.len(), options)
+    if problem is .Some(e) {
+        let _ = FangTls.tcp_close(handle)
+        fail Error { kind: e.kind, message: e.message.clone() }
+    }
+    if require_ca && ca_pem.len() == 0u64 {
+        let _ = FangTls.tcp_close(handle)
+        fail Error { kind: .Invalid, message: "explicit CA PEM bundle is empty" }
+    }
+    let host_bytes = std.bytes.of_str(host)
+    let alpn_bytes = std.bytes.of_str(alpn)
+    let err = error_buffer()
+    let kind = std.bytes.Bytes.zeroed(1u64).into_vec()
+    let upgraded = FangTls.upgrade(
+        handle,
+        host_bytes.view_of(),
+        ca_pem,
+        alpn_bytes.view_of(),
+        options.connect_timeout_ms,
+        options.io_timeout_ms,
+        mut err,
+        mut kind,
+    )
+    if upgraded == 0u64 {
+        fail error_from_code(kind[0u64], err)
+    }
+    Connection { handle: upgraded }
+}
+
+/// Reads exactly `out.len()` bytes under one deadline.
+pub fn Connection.read_exact(mut c: Connection, mut out: [u8]) needs { FangTls } fails { Error } {
+    if out.len() == 0u64 { return }
+    let err = error_buffer()
+    let status = FangTls.read_exact(c.handle, mut out, mut err)
+    if status != 0i64 {
+        fail status_error(status, err)
+    }
+}
+
+/// Reads up to `out.len()` bytes; 0 only on the peer's verified TLS close_notify.
+pub fn Connection.read_some(mut c: Connection, mut out: [u8]) -> u64 needs { FangTls } fails { Error } {
+    c.read_some_within(mut out, MAX_TIMEOUT_MS)?
+}
+
+/// Bounded partial read, capped by both the connection I/O limit and `limit_ms`.
+pub fn Connection.read_some_within(mut c: Connection, mut out: [u8], limit_ms: u64) -> u64
+    needs { FangTls } fails { Error } {
+    if out.len() == 0u64 { return 0u64 }
+    if limit_ms == 0u64 { fail Error { kind: .Timeout, message: "read deadline elapsed" } }
+    let err = error_buffer()
+    let n = FangTls.read_some_within(c.handle, limit_ms, mut out, mut err)
+    if n < 0i64 {
+        fail status_error(n, err)
+    }
+    n.to_u64()
+}
+
+/// Writes every byte of `data` under one deadline.
+pub fn Connection.write_all(c: Connection, data: [u8]) needs { FangTls } fails { Error } {
+    if data.len() == 0u64 { return }
+    let err = error_buffer()
+    let status = FangTls.write_all(c.handle, data, mut err)
+    if status != 0i64 {
+        fail status_error(status, err)
+    }
+}
+
+/// Sends close_notify best-effort and frees OpenSSL/socket state. Never fails.
+pub fn Connection.close(move c: Connection) needs { FangTls } {
+    let Connection { handle } = move c
+    let _ = FangTls.close(handle)
+}
+
+/// Reads exactly `out.len()` bytes from a raw TCP stream under one deadline.
+pub fn TcpStream.read_exact(mut s: TcpStream, mut out: [u8]) needs { FangTls } fails { Error } {
+    if out.len() == 0u64 { return }
+    let err = error_buffer()
+    let status = FangTls.tcp_read_exact(s.handle, mut out, mut err)
+    if status != 0i64 {
+        fail status_error(status, err)
+    }
+}
+
+/// Reads up to `out.len()` bytes from a raw TCP stream; 0 on EOF.
+pub fn TcpStream.read_some(mut s: TcpStream, mut out: [u8]) -> u64 needs { FangTls } fails { Error } {
+    s.read_some_within(mut out, MAX_TIMEOUT_MS)?
+}
+
+/// Bounded raw TCP partial read.
+pub fn TcpStream.read_some_within(mut s: TcpStream, mut out: [u8], limit_ms: u64) -> u64
+    needs { FangTls } fails { Error } {
+    if out.len() == 0u64 { return 0u64 }
+    if limit_ms == 0u64 { fail Error { kind: .Timeout, message: "read deadline elapsed" } }
+    let err = error_buffer()
+    let n = FangTls.tcp_read_some_within(s.handle, limit_ms, mut out, mut err)
+    if n < 0i64 {
+        fail status_error(n, err)
+    }
+    n.to_u64()
+}
+
+/// Writes every byte to a raw TCP stream under one deadline.
+pub fn TcpStream.write_all(s: TcpStream, data: [u8]) needs { FangTls } fails { Error } {
+    if data.len() == 0u64 { return }
+    let err = error_buffer()
+    let status = FangTls.tcp_write_all(s.handle, data, mut err)
+    if status != 0i64 {
+        fail status_error(status, err)
+    }
+}
+
+/// Closes a raw TCP stream. Never fails.
+pub fn TcpStream.close(move s: TcpStream) needs { FangTls } {
+    let TcpStream { handle } = move s
+    let _ = FangTls.tcp_close(handle)
+}

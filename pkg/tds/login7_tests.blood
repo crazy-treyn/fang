@@ -1,0 +1,515 @@
+namespace fang.tds
+
+priv fn read_login7_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("testdata/$name") catch {
+        std.sys.IoError { .. } => std.sys.Fs.read_text("pkg/tds/testdata/$name")?
+        _ => ?
+    }
+    let compact = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(text) {
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { compact.push_byte(b) }
+    }
+    let out = std.bytes.Bytes.with_capacity(compact.len() / 2)
+    out.push_hex_decoded(std.bytes.to_str(compact.view_of())?)?
+    out.into_vec()
+}
+
+priv fn login7_test_utf16(text: str) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for unit in units { out.push_u16_le(unit) }
+    out.into_vec()
+}
+
+priv fn login7_test_pattern(count: u64, start: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count { out.push(start + i.to_u8()) }
+    out
+}
+
+priv fn login7_u16_at(src: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(src, at).to_u64()
+}
+
+priv fn login7_u32_at(src: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(src, at).to_u64()
+}
+
+priv fn login7_bytes_equal(src: [u8], at: u64, expected: [u8]) -> bool {
+    if at > src.len() || src.len() - at < expected.len() { return false }
+    for i in 0..expected.len() {
+        if src[at + i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn login7_encode_error(
+    session: FabricSession,
+    access_token: str,
+    options: Login7Options,
+) -> Login7Error {
+    try {
+        let _ = encode_fabric_login7(session, access_token, options)?
+        Login7Error { kind: .EmptyAccessToken, at: 0 }
+    } catch {
+        Login7Error { kind, at } => Login7Error { kind, at }
+    }
+}
+
+priv fn login7_fixture_options() -> Login7Options {
+    Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0x0102_0304,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "fabric-host",
+        app_name: "fang",
+        server_name: "db.example",
+        client_interface_name: "fang",
+        language: "",
+        database: "fabricdb",
+        client_id: [0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55],
+        read_only_intent: false,
+    }
+}
+
+priv fn login7_strict_session() -> FabricSession {
+    FabricSession {
+        protection: .TlsBeforeTds,
+        encryption: .Some(.NotSupported),
+        fed_auth_echo: false,
+        server_nonce: .None,
+    }
+}
+
+priv fn login7_empty_options() -> Login7Options {
+    Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "",
+        app_name: "",
+        server_name: "",
+        client_interface_name: "",
+        language: "",
+        database: "",
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }
+}
+
+test "Fabric strict LOGIN7 fixture matches offsets, UTF-16 payload and FEDAUTH SecurityToken" {
+    provide { std.sys.Host } {
+        let raw = read_login7_fixture("login7_fabric_entra_strict.hex")?
+        assert raw.len() == 257
+        let options = login7_fixture_options()
+        let session = FabricSession {
+            protection: .TlsBeforeTds,
+            encryption: .Some(.NotSupported),
+            fed_auth_echo: true,
+            server_nonce: .Some(login7_test_pattern(32, 0x40)),
+        }
+        let token = "synthetic-entra-token"
+        let encoded = encode_fabric_login7(session, token, options)?
+        assert encoded == raw
+
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_LENGTH) == 257
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_TDS_VERSION) == 0x0800_0000u64
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_PACKET_SIZE) == 4_096
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_CLIENT_PROG_VER) == 0x0600_0000u64
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_CLIENT_PID) == 0x0102_0304u64
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_CONNECTION_ID) == 0
+        assert raw[LOGIN7_OFF_OPTION_FLAGS1] == 0xE0u8
+        assert raw[LOGIN7_OFF_OPTION_FLAGS2] == 0x03u8
+        assert raw[LOGIN7_OFF_TYPE_FLAGS] == 0x00u8
+        assert raw[LOGIN7_OFF_OPTION_FLAGS3] == 0x10u8
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_CLIENT_TIME_ZONE) == 0
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_CLIENT_LCID) == 0
+
+        // OffsetLength directory: byte offset and UTF-16 code-unit count.
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_HOSTNAME) == 94
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_HOSTNAME + 2u64) == 11
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_USERNAME) == 0
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_USERNAME + 2u64) == 0
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_PASSWORD) == 0
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_PASSWORD + 2u64) == 0
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_APPNAME) == 116
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_APPNAME + 2u64) == 4
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_SERVERNAME) == 124
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_SERVERNAME + 2u64) == 10
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_EXTENSION) == 144
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_EXTENSION + 2u64) == 4
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_CLIENT_INTERFACE) == 148
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_CLIENT_INTERFACE + 2u64) == 4
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_LANGUAGE) == 156
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_LANGUAGE + 2u64) == 0
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_DATABASE) == 156
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_DATABASE + 2u64) == 8
+        assert login7_bytes_equal(raw.view_of(), LOGIN7_OFF_CLIENT_ID, [0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55])
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_SSPI) == 172
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_SSPI + 2u64) == 0
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_ATTACH_DB) == 172
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_ATTACH_DB + 2u64) == 0
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_CHANGE_PASSWORD) == 172
+        assert login7_u16_at(raw.view_of(), LOGIN7_OFF_CHANGE_PASSWORD + 2u64) == 0
+        assert login7_u32_at(raw.view_of(), LOGIN7_OFF_SSPI_LONG) == 0
+
+        // Extension pointer DWORD at ibExtension points to FeatureExt.
+        assert login7_u32_at(raw.view_of(), 144) == 172
+        assert login7_bytes_equal(raw.view_of(), 94, login7_test_utf16("fabric-host").view_of())
+        assert login7_bytes_equal(raw.view_of(), 116, login7_test_utf16("fang").view_of())
+        assert login7_bytes_equal(raw.view_of(), 124, login7_test_utf16("db.example").view_of())
+        assert login7_bytes_equal(raw.view_of(), 148, login7_test_utf16("fang").view_of())
+        assert login7_bytes_equal(raw.view_of(), 156, login7_test_utf16("fabricdb").view_of())
+
+        // FeatureExt: FEDAUTH id, FeatureDataLen, options, L_VARBYTE token, nonce, terminator.
+        assert raw[172] == LOGIN7_FEATURE_FEDAUTH
+        assert login7_u32_at(raw.view_of(), 173) == 79
+        assert raw[177] == 0x03u8 // SecurityToken (1 << 1) | echo
+        assert login7_u32_at(raw.view_of(), 178) == 42
+        assert login7_bytes_equal(raw.view_of(), 182, login7_test_utf16(token).view_of())
+        assert login7_bytes_equal(raw.view_of(), 224, login7_test_pattern(32, 0x40).view_of())
+        assert raw[256] == LOGIN7_FEATURE_TERMINATOR
+
+        // The payload wraps as a LOGIN7 (0x10) TDS message without transport.
+        let limits = Limits {}
+        let wrapped = encode_message(.Login7, encoded.view_of(), MessageOptions {}, limits)?
+        assert wrapped.len() == 265
+        let packet = decode_packet(wrapped.view_of(), limits)?
+        assert packet.header.kind == .Login7
+        assert packet.payload == raw
+    }
+}
+
+test "Fabric strict LOGIN7 encodes UTF-16LE offsets using code units" {
+    let options = Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "h😀",
+        app_name: "é",
+        server_name: "東京",
+        client_interface_name: "",
+        language: "l",
+        database: "d",
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }
+    let token = "é😀"
+    let raw = encode_fabric_login7(login7_strict_session(), token, options)?
+    assert raw.len() == 131
+    assert login7_u32_at(raw.view_of(), LOGIN7_OFF_LENGTH) == 131
+    assert raw[LOGIN7_OFF_OPTION_FLAGS1] == 0xE0u8
+    assert raw[LOGIN7_OFF_OPTION_FLAGS2] == 0x03u8
+    assert raw[LOGIN7_OFF_TYPE_FLAGS] == 0x00u8
+    assert raw[LOGIN7_OFF_OPTION_FLAGS3] == 0x10u8
+
+    // "h😀" is three UTF-16 code units (one BMP + one surrogate pair) = 6 bytes.
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_HOSTNAME) == 94
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_HOSTNAME + 2u64) == 3
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_APPNAME) == 100
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_APPNAME + 2u64) == 1
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_SERVERNAME) == 102
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_SERVERNAME + 2u64) == 2
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_EXTENSION) == 106
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_EXTENSION + 2u64) == 4
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_CLIENT_INTERFACE) == 110
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_CLIENT_INTERFACE + 2u64) == 0
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_LANGUAGE) == 110
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_LANGUAGE + 2u64) == 1
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_DATABASE) == 112
+    assert login7_u16_at(raw.view_of(), LOGIN7_OFF_DATABASE + 2u64) == 1
+    assert login7_u32_at(raw.view_of(), 106) == 114
+
+    let host_utf16 = login7_test_utf16("h😀")
+    assert host_utf16.len() == 6
+    assert login7_bytes_equal(raw.view_of(), 94, host_utf16.view_of())
+    let token_utf16 = login7_test_utf16(token)
+    assert token_utf16.len() == 6
+    assert token_utf16[0] == 0xE9u8 && token_utf16[1] == 0x00u8
+    assert token_utf16[2] == 0x3Du8 && token_utf16[3] == 0xD8u8
+    assert token_utf16[4] == 0x00u8 && token_utf16[5] == 0xDEu8
+
+    // FeatureDataLen = options(1) + LONGLEN(4) + token bytes(6).
+    assert raw[114] == LOGIN7_FEATURE_FEDAUTH
+    assert login7_u32_at(raw.view_of(), 115) == 11
+    assert raw[119] == 0x02u8 // SecurityToken, no echo
+    assert login7_u32_at(raw.view_of(), 120) == 6
+    assert login7_bytes_equal(raw.view_of(), 124, token_utf16.view_of())
+    assert raw[130] == LOGIN7_FEATURE_TERMINATOR
+}
+
+test "Fabric LOGIN7 FEDAUTH echo and server nonce follow FabricSession" {
+    let options = login7_fixture_options()
+    let token = "synthetic-entra-token"
+    let token_bytes = login7_test_utf16(token)
+    for echo in [false, true] {
+        let no_nonce = FabricSession {
+            protection: .TlsBeforeTds,
+            encryption: .Some(.NotSupported),
+            fed_auth_echo: echo,
+            server_nonce: .None,
+        }
+        let plain = encode_fabric_login7(no_nonce, token, options)?
+        assert plain.len() == 225
+        assert login7_u32_at(plain.view_of(), LOGIN7_OFF_LENGTH) == 225
+        assert plain[172] == LOGIN7_FEATURE_FEDAUTH
+        assert login7_u32_at(plain.view_of(), 173) == 47
+        assert plain[177] == (if echo { 0x03u8 } else { 0x02u8 })
+        assert login7_u32_at(plain.view_of(), 178) == token_bytes.len()
+        assert login7_bytes_equal(plain.view_of(), 182, token_bytes.view_of())
+        assert plain[224] == LOGIN7_FEATURE_TERMINATOR
+
+        let with_nonce = FabricSession {
+            protection: .TlsBeforeTds,
+            encryption: .Some(.NotSupported),
+            fed_auth_echo: echo,
+            server_nonce: .Some(login7_test_pattern(32, 0x80)),
+        }
+        let nonce_bytes = encode_fabric_login7(with_nonce, token, options)?
+        assert nonce_bytes.len() == 257
+        assert login7_u32_at(nonce_bytes.view_of(), LOGIN7_OFF_LENGTH) == 257
+        assert login7_u32_at(nonce_bytes.view_of(), 173) == 79
+        assert nonce_bytes[177] == (if echo { 0x03u8 } else { 0x02u8 })
+        assert login7_bytes_equal(nonce_bytes.view_of(), 224, login7_test_pattern(32, 0x80).view_of())
+        assert nonce_bytes[256] == LOGIN7_FEATURE_TERMINATOR
+    }
+}
+
+test "Fabric LOGIN7 encoder rejects wrong TLS, nonce, token, packet and field bounds" {
+    let session = login7_strict_session()
+    let options = login7_fixture_options()
+
+    let full = FabricSession {
+        protection: .FullSessionTls,
+        encryption: .Some(.On),
+        fed_auth_echo: true,
+        server_nonce: .None,
+    }
+    assert login7_encode_error(full, "token", options) == Login7Error {
+        kind: .NotStrictTls, at: 0,
+    }
+
+    let short_nonce = FabricSession {
+        protection: .TlsBeforeTds,
+        encryption: .Some(.NotSupported),
+        fed_auth_echo: true,
+        server_nonce: .Some(login7_test_pattern(31, 1)),
+    }
+    assert login7_encode_error(short_nonce, "token", options) == Login7Error {
+        kind: .InvalidNonceLength { length: 31 }, at: 0,
+    }
+    let long_nonce = FabricSession {
+        protection: .TlsBeforeTds,
+        encryption: .Some(.NotSupported),
+        fed_auth_echo: true,
+        server_nonce: .Some(login7_test_pattern(33, 1)),
+    }
+    assert login7_encode_error(long_nonce, "token", options) == Login7Error {
+        kind: .InvalidNonceLength { length: 33 }, at: 0,
+    }
+
+    assert login7_encode_error(session, "", options) == Login7Error {
+        kind: .EmptyAccessToken, at: 0,
+    }
+
+    for size in [511u32, 32_768u32] {
+        let bad_packet = Login7Options {
+            packet_size: size,
+            client_prog_ver: 0x0600_0000,
+            client_pid: 0,
+            client_time_zone: 0,
+            client_lcid: 0,
+            host_name: "",
+            app_name: "",
+            server_name: "",
+            client_interface_name: "",
+            language: "",
+            database: "",
+            client_id: [0u8; 6],
+            read_only_intent: false,
+        }
+        assert login7_encode_error(session, "token", bad_packet) == Login7Error {
+            kind: .InvalidPacketSize { size }, at: LOGIN7_OFF_PACKET_SIZE,
+        }
+    }
+
+    let too_long = std.text.repeat("x", 129u64)
+    assert login7_encode_error(session, "token", Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: too_long.clone(),
+        app_name: "",
+        server_name: "",
+        client_interface_name: "",
+        language: "",
+        database: "",
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }) == Login7Error {
+        kind: .FieldTooLong { field: .HostName, chars: 129, limit: LOGIN7_MAX_NAME_CHARS },
+        at: LOGIN7_OFF_HOSTNAME,
+    }
+    assert login7_encode_error(session, "token", Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "",
+        app_name: too_long.clone(),
+        server_name: "",
+        client_interface_name: "",
+        language: "",
+        database: "",
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }) == Login7Error {
+        kind: .FieldTooLong { field: .AppName, chars: 129, limit: LOGIN7_MAX_NAME_CHARS },
+        at: LOGIN7_OFF_APPNAME,
+    }
+    assert login7_encode_error(session, "token", Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "",
+        app_name: "",
+        server_name: too_long.clone(),
+        client_interface_name: "",
+        language: "",
+        database: "",
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }) == Login7Error {
+        kind: .FieldTooLong { field: .ServerName, chars: 129, limit: LOGIN7_MAX_NAME_CHARS },
+        at: LOGIN7_OFF_SERVERNAME,
+    }
+    assert login7_encode_error(session, "token", Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "",
+        app_name: "",
+        server_name: "",
+        client_interface_name: too_long.clone(),
+        language: "",
+        database: "",
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }) == Login7Error {
+        kind: .FieldTooLong { field: .ClientInterfaceName, chars: 129, limit: LOGIN7_MAX_NAME_CHARS },
+        at: LOGIN7_OFF_CLIENT_INTERFACE,
+    }
+    assert login7_encode_error(session, "token", Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "",
+        app_name: "",
+        server_name: "",
+        client_interface_name: "",
+        language: too_long.clone(),
+        database: "",
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }) == Login7Error {
+        kind: .FieldTooLong { field: .Language, chars: 129, limit: LOGIN7_MAX_NAME_CHARS },
+        at: LOGIN7_OFF_LANGUAGE,
+    }
+    assert login7_encode_error(session, "token", Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "",
+        app_name: "",
+        server_name: "",
+        client_interface_name: "",
+        language: "",
+        database: too_long.clone(),
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }) == Login7Error {
+        kind: .FieldTooLong { field: .Database, chars: 129, limit: LOGIN7_MAX_NAME_CHARS },
+        at: LOGIN7_OFF_DATABASE,
+    }
+}
+
+test "Fabric LOGIN7 encoder enforces 128K-1 length boundary and redacts tokens" {
+    let session = login7_strict_session()
+    let options = login7_empty_options()
+    let empty_len = encode_fabric_login7(session, "a", options)?.len()
+    assert empty_len == 111 // 94 + 4-byte pointer + 11-byte FEDAUTH FeatureExt + 2-byte token
+    let max_token = std.text.repeat("a", 65_481u64)
+    let at_limit = encode_fabric_login7(session, max_token, options)?
+    assert at_limit.len() == LOGIN7_MAX_LEN
+    assert login7_u32_at(at_limit.view_of(), LOGIN7_OFF_LENGTH) == LOGIN7_MAX_LEN
+    assert at_limit[LOGIN7_MAX_LEN - 1u64] == LOGIN7_FEATURE_TERMINATOR
+
+    let too_big_token = std.text.repeat("a", 65_482u64)
+    assert login7_encode_error(session, too_big_token, options) == Login7Error {
+        kind: .TooLarge { bytes: 131_073, limit: LOGIN7_MAX_LEN },
+        at: 0,
+    }
+
+    let secret = "SYNTHETIC-SECRET-TOKEN-DO-NOT-LOG"
+    let nonce_session = FabricSession {
+        protection: .TlsBeforeTds,
+        encryption: .Some(.NotSupported),
+        fed_auth_echo: true,
+        server_nonce: .Some(login7_test_pattern(32, 0x20)),
+    }
+    let summary_options = Login7Options {
+        packet_size: 4_096,
+        client_prog_ver: 0x0600_0000,
+        client_pid: 0,
+        client_time_zone: 0,
+        client_lcid: 0,
+        host_name: "host",
+        app_name: "fang",
+        server_name: "db.example",
+        client_interface_name: "fang",
+        language: "",
+        database: "fabricdb",
+        client_id: [0u8; 6],
+        read_only_intent: false,
+    }
+    let summary = fabric_login7_redacted_summary(nonce_session, secret, summary_options)
+    assert summary.contains("<redacted>")
+    assert !summary.contains("SYNTHETIC")
+    assert !summary.contains("SECRET")
+    assert !summary.contains("DO-NOT-LOG")
+    assert summary.contains("server: db.example")
+    assert summary.contains("database: fabricdb")
+    assert summary.contains("fed_auth_echo: true")
+    assert summary.contains("server_nonce: present")
+    let expected_token_bytes = std.utf16.utf8_to_utf16(secret).len() * 2u64
+    assert summary.contains("token_utf16_bytes: ${expected_token_bytes}")
+    assert redact_access_token(secret) == "<redacted>"
+    assert redact_access_token("") == "<redacted>"
+
+    // Oversized-token errors carry only byte counts, never token bytes.
+    let huge_secret = std.text.repeat("SECRET", 12_000u64)
+    let err = login7_encode_error(session, huge_secret, options)
+    assert err == Login7Error {
+        kind: .TooLarge { bytes: 144_109, limit: LOGIN7_MAX_LEN },
+        at: 0,
+    }
+    let rendered = std.text.show(err)
+    assert !rendered.contains("SECRET")
+}

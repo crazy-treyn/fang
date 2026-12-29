@@ -1,0 +1,171 @@
+namespace fang.tds
+
+priv fn sql_login7_u16(src: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(src, at).to_u64()
+}
+
+priv fn sql_login7_u32(src: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(src, at).to_u64()
+}
+
+priv fn sql_login7_utf16(text: str) -> Vec<u8> {
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(text)
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for unit in units {
+        out.push_u16_le(unit)
+    }
+    out.into_vec()
+}
+
+priv fn sql_login7_field(src: [u8], offset_field: u64) -> Vec<u8> {
+    let off = sql_login7_u16(src, offset_field)
+    let chars = sql_login7_u16(src, offset_field + 2u64)
+    let out = std.bytes.Bytes.with_capacity(chars * 2u64)
+    out.push_bytes(src[off..off + chars * 2u64])
+    out.into_vec()
+}
+
+priv fn sql_login7_sql_options() -> SqlLogin7Options {
+    SqlLogin7Options {
+        packet_size: 4_096u32,
+        client_prog_ver: 0x0600_0000u32,
+        client_pid: 0x0102_0304u32,
+        client_time_zone: 0u32,
+        client_lcid: 0u32,
+        host_name: "workstation",
+        username: "sa-user",
+        password: "p@ssw0rd",
+        app_name: "fang",
+        server_name: "sql.example",
+        client_interface_name: "fang",
+        language: "us_english",
+        database: "appdb",
+        client_id: [0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55],
+        read_only_intent: true,
+    }
+}
+
+test "SQL password obfuscation swaps nibbles and XORs 0xA5" {
+    let raw = std.utf16.utf8_to_utf16("p@ssw0rd")
+    let expected = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for unit in raw {
+        let lo = (unit & 0x00FFu16).to_u8()
+        let hi = (unit >> 8u16).to_u8()
+        expected.push_byte((((lo.to_u16() << 4u16) | (lo.to_u16() >> 4u16)) ^ 0xA5u16).to_u8())
+        expected.push_byte((((hi.to_u16() << 4u16) | (hi.to_u16() >> 4u16)) ^ 0xA5u16).to_u8())
+    }
+    let encoded = obfuscate_password("p@ssw0rd")
+    assert encoded.len() == 16u64
+    assert encoded == expected.into_vec()
+    assert encoded[0] == 0xA2u8
+    assert encoded[1] == 0xA5u8
+    assert encoded[2] == 0xA1u8
+    assert deobfuscate_password(encoded.view_of())? == "p@ssw0rd"
+
+    // Unicode passwords round trip through UTF-16LE obfuscation.
+    let unicode = obfuscate_password("päss")
+    assert deobfuscate_password(unicode.view_of())? == "päss"
+}
+
+test "SQL auth LOGIN7 encodes TDS 7.4 header, fields, obfuscated password and flags" {
+    let options = sql_login7_sql_options()
+    let encoded = encode_sql_login7(options)?
+    assert encoded.len() > LOGIN7_FIXED_LEN
+    assert sql_login7_u32(encoded.view_of(), LOGIN7_OFF_LENGTH) == encoded.len()
+    assert sql_login7_u32(encoded.view_of(), LOGIN7_OFF_TDS_VERSION) == 0x7400_0004u64
+    assert sql_login7_u32(encoded.view_of(), LOGIN7_OFF_PACKET_SIZE) == 4_096u64
+    assert sql_login7_u32(encoded.view_of(), LOGIN7_OFF_CLIENT_PROG_VER) == 0x0600_0000u64
+    assert sql_login7_u32(encoded.view_of(), LOGIN7_OFF_CLIENT_PID) == 0x0102_0304u64
+    assert sql_login7_u32(encoded.view_of(), LOGIN7_OFF_CONNECTION_ID) == 0u64
+    assert encoded[LOGIN7_OFF_OPTION_FLAGS1] == 0xE0u8
+    assert encoded[LOGIN7_OFF_OPTION_FLAGS2] == 0x03u8
+    assert (encoded[LOGIN7_OFF_OPTION_FLAGS2] & 0x80u8) == 0u8 // fIntSecurity = 0
+    assert encoded[LOGIN7_OFF_TYPE_FLAGS] == 0x20u8 // read-only intent
+    assert encoded[LOGIN7_OFF_OPTION_FLAGS3] == 0x00u8 // no FeatureExt
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_HOSTNAME) == LOGIN7_FIXED_LEN
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_USERNAME + 2u64) == 7u64
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_PASSWORD + 2u64) == 8u64
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_EXTENSION) == 0u64
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_EXTENSION + 2u64) == 0u64
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_LANGUAGE + 2u64) == 10u64
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_DATABASE + 2u64) == 5u64
+
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_HOSTNAME) == sql_login7_utf16("workstation")
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_USERNAME) == sql_login7_utf16("sa-user")
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_APPNAME) == sql_login7_utf16("fang")
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_SERVERNAME) == sql_login7_utf16("sql.example")
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_CLIENT_INTERFACE) == sql_login7_utf16("fang")
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_LANGUAGE) == sql_login7_utf16("us_english")
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_DATABASE) == sql_login7_utf16("appdb")
+    assert deobfuscate_password(sql_login7_field(encoded.view_of(), LOGIN7_OFF_PASSWORD))? == "p@ssw0rd"
+
+    // Default neutral app and interface names are "fang".
+    let defaults = SqlLogin7Options { username: "u", password: "p" }
+    let default_encoded = encode_sql_login7(defaults)?
+    assert sql_login7_field(default_encoded.view_of(), LOGIN7_OFF_APPNAME) == sql_login7_utf16("fang")
+    assert sql_login7_field(default_encoded.view_of(), LOGIN7_OFF_CLIENT_INTERFACE) == sql_login7_utf16("fang")
+    assert default_encoded[LOGIN7_OFF_TYPE_FLAGS] == 0x00u8
+
+    // Invalid packet size and over-long fields fail closed.
+    let bad: Login7Error = try {
+        let _ = encode_sql_login7(SqlLogin7Options { username: "a", password: "p", packet_size: 100u32 })?
+        Login7Error { kind: .EmptyAccessToken, at: 0 }
+    } catch {
+        e => e,
+    }
+    assert bad.kind == Login7ErrorKind.InvalidPacketSize { size: 100u32 }
+
+    let long_buf = std.bytes.Bytes.with_capacity(129u64)
+    for _ in 0..129u64 {
+        long_buf.push_byte(97u8)
+    }
+    let long_name = long_buf.into_str()? 
+    let too_long: Login7Error = try {
+        let _ = encode_sql_login7(SqlLogin7Options { username: long_name, password: "p" })?
+        Login7Error { kind: .EmptyAccessToken, at: 0 }
+    } catch {
+        e => e,
+    }
+    assert too_long.kind == Login7ErrorKind.FieldTooLong { field: .UserName, chars: 129u64, limit: LOGIN7_MAX_NAME_CHARS }
+}
+
+test "Fabric strict Entra LOGIN7 defaults to fang and refuses non-strict sessions" {
+    let session = FabricSession {
+        protection: .TlsBeforeTds,
+        encryption: .Some(.NotSupported),
+        fed_auth_echo: true,
+        server_nonce: .Some(std.bytes.of_str("0123456789abcdef0123456789abcdef")),
+    }
+    let token = "synthetic-entra-token"
+    let encoded = encode_fabric_login7(session, token, Login7Options {})?
+    assert sql_login7_u32(encoded.view_of(), LOGIN7_OFF_TDS_VERSION) == 0x0800_0000u64
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_APPNAME) == sql_login7_utf16("fang")
+    assert sql_login7_field(encoded.view_of(), LOGIN7_OFF_CLIENT_INTERFACE) == sql_login7_utf16("fang")
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_USERNAME + 2u64) == 0u64
+    assert sql_login7_u16(encoded.view_of(), LOGIN7_OFF_PASSWORD + 2u64) == 0u64
+    assert encoded[LOGIN7_OFF_OPTION_FLAGS2] == 0x03u8
+    assert encoded[LOGIN7_OFF_OPTION_FLAGS3] == 0x10u8
+    let summary = fabric_login7_redacted_summary(session, token, Login7Options {})
+    assert !summary.contains(token)
+    assert summary.contains("<redacted>")
+
+    let non_strict: Login7Error = try {
+        let _ = encode_fabric_login7(
+            FabricSession { protection: .NoTls, encryption: .None, fed_auth_echo: false, server_nonce: .None },
+            token,
+            Login7Options {},
+        )?
+        Login7Error { kind: .EmptyAccessToken, at: 0 }
+    } catch {
+        e => e,
+    }
+    assert non_strict.kind is .NotStrictTls
+
+    let empty_token: Login7Error = try {
+        let _ = encode_fabric_login7(session, "", Login7Options {})?
+        Login7Error { kind: .EmptyAccessToken, at: 0 }
+    } catch {
+        e => e,
+    }
+    assert empty_token.kind is .EmptyAccessToken
+}

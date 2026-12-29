@@ -1,0 +1,98 @@
+namespace fang.core
+
+test "dialects and error kinds expose stable names and retryability" {
+    assert Dialect.SqlServer == Dialect.SqlServer
+    assert ErrorKind.InvalidConfig.name() == "invalid_config"
+    assert ErrorKind.Conflict.name() == "conflict"
+    assert ErrorKind.is_retryable(.Conflict)
+    assert ErrorKind.is_retryable(.Transient)
+    assert ErrorKind.is_retryable(.Timeout)
+    assert ErrorKind.is_retryable(.Connect)
+    assert !ErrorKind.is_retryable(.Auth)
+    assert !ErrorKind.is_retryable(.Query)
+    assert !ErrorKind.is_retryable(.Unsupported)
+}
+
+test "error constructors classify and redact secrets" {
+    let e = Error.new(.Auth, "login failed password=hunter2 token: abc123")
+    assert e.kind == .Auth
+    assert !e.retryable
+    assert !e.message.contains("hunter2")
+    assert !e.message.contains("abc123")
+    assert e.message.contains("<redacted>")
+
+    let q = Error.query(208, "42S02", "invalid object 'x' password=secret")
+    assert q.kind == .Query
+    assert q.code == 208i32
+    assert q.sql_state == "42S02"
+    assert !q.message.contains("secret")
+
+    let c = Error.with_code(.Transient, 1205, "deadlock")
+    assert c.retryable
+    assert c.code == 1205i32
+    assert c.sql_state == ""
+
+    let t = Error.with_sql(.Timeout, 0, "HYT00", "timed out")
+    assert t.retryable
+    assert t.kind == .Timeout
+
+    let overridden = Error.with_retryable(q, true)
+    assert overridden.retryable
+    assert overridden.code == q.code
+}
+
+test "redact handles urls, tokens, quotes and leaves plain text" {
+    assert redact("plain message") == "plain message"
+    let url = redact("https://user:pass@example.com/path?token=abc123&x=1")
+    assert !url.contains("user:pass")
+    assert !url.contains("abc123")
+    assert url.contains("@example.com/path")
+    assert url.contains("<redacted>")
+
+    let auth = redact("Authorization: Bearer top-secret-value")
+    assert !auth.contains("top-secret-value")
+    assert auth.contains("Authorization: <redacted>")
+
+    let json = redact("{\"client_secret\":\"s3cr3t\",\"ok\":true}")
+    assert !json.contains("s3cr3t")
+    assert json.contains("\"ok\":true")
+
+    assert redact_secret("anything") == "<redacted>"
+    let sanitized = Error.sanitized(Error { kind: .Protocol, message: "pwd=leak" })
+    assert sanitized.message == "pwd=<redacted>"
+    assert sanitized.kind == .Protocol
+}
+
+test "limits defaults are positive and validate" {
+    let limits = Limits {}
+    assert limits.max_rows == DEFAULT_MAX_ROWS
+    assert limits.max_columns == DEFAULT_MAX_COLUMNS
+    assert limits.max_value_bytes == DEFAULT_MAX_VALUE_BYTES
+    assert limits.max_response_bytes == DEFAULT_MAX_RESPONSE_BYTES
+    assert limits.connect_timeout_ms == DEFAULT_CONNECT_TIMEOUT_MS
+    assert limits.io_timeout_ms == DEFAULT_IO_TIMEOUT_MS
+    limits.check()?
+
+    let bad: Error = try {
+        let _ = Limits { max_rows: 0u64 }.check()?
+        Error { kind: .Query, message: "unexpected" }
+    } catch {
+        e => e,
+    }
+    assert bad.kind == .InvalidConfig
+    assert !bad.retryable
+}
+
+test "column metadata and value descriptors" {
+    let col = ColumnMeta { name: "id", type_name: "int", nullable: false, precision: 10u8, scale: 0u8 }
+    assert col.name == "id"
+    assert !col.nullable
+    let v = Value.I64(42i64)
+    assert !Value.is_null(v)
+    assert Value.type_name(v) == "i64"
+    let n = Value.Null
+    assert Value.is_null(n)
+    assert Value.type_name(n) == "null"
+    let b = Value.Bytes(std.bytes.of_str("abc"))
+    assert Value.type_name(b) == "bytes"
+}

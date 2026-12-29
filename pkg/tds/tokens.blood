@@ -1,0 +1,568 @@
+/// Shared structural decoders for TDS result/login tokens: ERROR/INFO
+/// messages, ENVCHANGE records and routing targets.
+namespace fang.tds
+
+/// Token codes shared by login and SQLBatch result streams.
+pub const TOKEN_ERROR: u8 = 0xAA
+pub const TOKEN_INFO: u8 = 0xAB
+pub const TOKEN_LOGINACK: u8 = 0xAD
+pub const TOKEN_FEATUREEXTACK: u8 = 0xAE
+pub const TOKEN_ENVCHANGE: u8 = 0xE3
+pub const TOKEN_DONE: u8 = 0xFD
+pub const TOKEN_DONEPROC: u8 = 0xFE
+pub const TOKEN_DONEINPROC: u8 = 0xFF
+
+/// ENVCHANGE change types handled explicitly.
+pub const ENV_DATABASE: u8 = 1
+pub const ENV_LANGUAGE: u8 = 2
+pub const ENV_CHARSET: u8 = 3
+pub const ENV_PACKET_SIZE: u8 = 4
+pub const ENV_SORT_LID: u8 = 5
+pub const ENV_SORT_FLAGS: u8 = 6
+pub const ENV_SQL_COLLATION: u8 = 7
+pub const ENV_BEGIN_TRANSACTION: u8 = 8
+pub const ENV_COMMIT_TRANSACTION: u8 = 9
+pub const ENV_ROLLBACK_TRANSACTION: u8 = 10
+pub const ENV_ENLIST_DTC: u8 = 11
+pub const ENV_DEFECT_TRANSACTION: u8 = 12
+pub const ENV_MIRRORING_PARTNER: u8 = 13
+pub const ENV_TRANSACTION_ENDED: u8 = 17
+pub const ENV_RESET_CONNECTION_ACK: u8 = 18
+pub const ENV_USER_INSTANCE: u8 = 19
+pub const ENV_ROUTING: u8 = 20
+pub const ENV_ENHANCED_ROUTING: u8 = 21
+
+/// Routing target bounds from MS-TDS 2.2.7.9 and DNS limits.
+pub const MAX_ROUTING_DATABASE_CHARS: u64 = 128
+pub const MAX_ROUTING_SERVER_CHARS: u64 = 255
+
+/// A fully decoded ERROR or INFO token.
+@derive(Eq, Show)
+pub struct ServerMessage {
+    pub number: u32
+    pub state: u8
+    pub class: u8
+    pub message: str
+    pub server_name: str
+    pub proc_name: str
+    pub line: u32
+}
+
+/// Validated TCP routing target from ENVCHANGE type 20 or 21.
+@derive(Eq, Show)
+pub struct LoginRoute {
+    pub protocol: u8
+    pub port: u16
+    pub server: str
+    pub database: Option<str>
+    pub enhanced: bool
+}
+
+/// Structured value carried by an ENVCHANGE token.
+@derive(Eq, Show)
+pub enum EnvChangeValue {
+    None
+    Text { new: str, old: str }
+    Bytes { new: Vec<u8>, old: Vec<u8> }
+    PacketSize { size: u64, old: str }
+    Routing { route: LoginRoute }
+    Raw { data: Vec<u8> }
+}
+
+/// One decoded ENVCHANGE token. `transaction_descriptor` is populated for
+/// Begin/Commit/Rollback transaction change types 8, 9 and 10.
+@derive(Eq, Show)
+pub struct EnvChange {
+    pub change_type: u8
+    pub value: EnvChangeValue
+    pub transaction_descriptor: Option<u64> = .None
+    pub packet_size: Option<u64> = .None
+    pub route: Option<LoginRoute> = .None
+}
+
+/// Structural token decoding error with a byte offset.
+@derive(Copy, Eq, Show)
+pub enum TokenErrorKind {
+    Truncated { need: u64, left: u64 }
+    UnexpectedToken { expected: u8, got: u8 }
+    InvalidMessageLength { token: u8, length: u64 }
+    InvalidUtf16 { token: u8, field: u8 }
+    InvalidEnvChangeLength { change_type: u8 }
+    InvalidEnvChangeOldValue { change_type: u8 }
+    InvalidPacketSize
+    PacketSizeOutOfRange { value: u64 }
+    UnsupportedRoutingProtocol { protocol: u8 }
+    InvalidRoutingPort
+    InvalidRoutingLength { length: u64 }
+    InvalidRoutingOldValue
+    EmptyRoutingServer
+    InvalidRoutingServerChars
+    RoutingServerTooLong { chars: u64, limit: u64 }
+    EmptyRoutingDatabase
+    InvalidRoutingDatabaseChars
+    RoutingDatabaseTooLong { chars: u64, limit: u64 }
+    ValueExceedsLimit { bytes: u64, limit: u64 }
+}
+
+/// Explicit token decoding error.
+@derive(Copy, Eq, Show)
+pub struct TokenError {
+    pub kind: TokenErrorKind
+    pub at: u64
+}
+
+/// True when ERROR/INFO LineNumber is a 4-byte LONG (TDS 7.2+).
+pub fn version_uses_u32_line(version: Version) -> bool {
+    match version {
+        .Tds70 | .Tds71 => false,
+        .Tds72 | .Tds73A | .Tds73B | .Tds74 | .Tds80 => true,
+    }
+}
+
+pub fn version_uses_u32_done_count(version: Version) -> bool {
+    match version {
+        .Tds70 | .Tds71 => false,
+        .Tds72 | .Tds73A | .Tds73B | .Tds74 | .Tds80 => true,
+    }
+}
+
+priv fn token_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out.into_vec()
+}
+
+priv fn need_range(src: [u8], at: u64, count: u64, end: u64) fails { TokenError } {
+    let left = if at <= end && end <= src.len() { end - at } else { 0u64 }
+    if count > left {
+        fail TokenError { kind: .Truncated { need: count, left }, at }
+    }
+}
+
+priv fn take_u8(src: [u8], mut at: u64, end: u64) -> u8 fails { TokenError } {
+    need_range(src, at, 1u64, end)?
+    let v = src[at]
+    at += 1u64
+    v
+}
+
+priv fn take_u16_le(src: [u8], mut at: u64, end: u64) -> u16 fails { TokenError } {
+    need_range(src, at, 2u64, end)?
+    let v = std.bytes.load_u16_le(src, at)
+    at += 2u64
+    v
+}
+
+priv fn take_u32_le(src: [u8], mut at: u64, end: u64) -> u32 fails { TokenError } {
+    need_range(src, at, 4u64, end)?
+    let v = std.bytes.load_u32_le(src, at)
+    at += 4u64
+    v
+}
+
+priv fn take_u32_be(src: [u8], mut at: u64, end: u64) -> u32 fails { TokenError } {
+    need_range(src, at, 4u64, end)?
+    let v = src[at].to_u32() * 16_777_216u32
+        + src[at + 1u64].to_u32() * 65_536u32
+        + src[at + 2u64].to_u32() * 256u32
+        + src[at + 3u64].to_u32()
+    at += 4u64
+    v
+}
+
+priv fn decode_utf16_units(
+    src: [u8],
+    at: u64,
+    chars: u64,
+    end: u64,
+    token: u8,
+    field: u8,
+    max_bytes: u64,
+) -> str fails { TokenError } {
+    let bytes = chars * 2u64
+    if bytes > max_bytes {
+        fail TokenError { kind: .ValueExceedsLimit { bytes, limit: max_bytes }, at }
+    }
+    need_range(src, at, bytes, end)?
+    if bytes == 0u64 { return "" }
+    let units: Vec<u16> = Vec.with_capacity<u16>(chars)
+    let i: u64 = 0
+    while i < chars {
+        let lo = src[at + i * 2u64].to_u16()
+        let hi = src[at + i * 2u64 + 1u64].to_u16()
+        units.push(lo + hi * 256u16)
+        i += 1u64
+    }
+    try {
+        std.utf16.utf16_to_utf8_strict(units)?
+    } catch {
+        std.Malformed { .. } => fail TokenError { kind: .InvalidUtf16 { token, field }, at },
+    }
+}
+
+priv fn read_b_varchar(
+    src: [u8],
+    mut at: u64,
+    end: u64,
+    token: u8,
+    field: u8,
+    max_bytes: u64,
+) -> (str, u64) fails { TokenError } {
+    let chars = take_u8(src, mut at, end)?.to_u64()
+    let text = decode_utf16_units(src, at, chars, end, token, field, max_bytes)?
+    at += chars * 2u64
+    (text, chars)
+}
+
+priv fn read_us_varchar(
+    src: [u8],
+    mut at: u64,
+    end: u64,
+    token: u8,
+    field: u8,
+    max_bytes: u64,
+) -> (str, u64) fails { TokenError } {
+    let chars = take_u16_le(src, mut at, end)?.to_u64()
+    let text = decode_utf16_units(src, at, chars, end, token, field, max_bytes)?
+    at += chars * 2u64
+    (text, chars)
+}
+
+priv fn read_b_varbyte(
+    src: [u8],
+    mut at: u64,
+    end: u64,
+    max_bytes: u64,
+) -> Vec<u8> fails { TokenError } {
+    let len = take_u8(src, mut at, end)?.to_u64()
+    if len > max_bytes {
+        fail TokenError { kind: .ValueExceedsLimit { bytes: len, limit: max_bytes }, at }
+    }
+    need_range(src, at, len, end)?
+    let out = token_copy_bytes(src[at..at + len])
+    at += len
+    out
+}
+
+/// Decode one ERROR (0xAA) or INFO (0xAB) token. `at` points just after the
+/// token byte; returns the structured message and the stream offset after the
+/// token payload.
+pub fn decode_message_token(
+    src: [u8],
+    mut at: u64,
+    token: u8,
+    version: Version,
+    max_value_bytes: u64,
+) -> (ServerMessage, u64) fails { TokenError } {
+    let token_at = at
+    let length = take_u16_le(src, mut at, src.len())?.to_u64()
+    need_range(src, at, length, src.len())?
+    let end = at + length
+    let number = take_u32_le(src, mut at, end)?
+    let state = take_u8(src, mut at, end)?
+    let class = take_u8(src, mut at, end)?
+    let (message, _) = read_us_varchar(src, mut at, end, token, 1u8, max_value_bytes)?
+    let (server_name, _) = read_b_varchar(src, mut at, end, token, 2u8, max_value_bytes)?
+    let (proc_name, _) = read_b_varchar(src, mut at, end, token, 3u8, max_value_bytes)?
+    let line: u32 = if version_uses_u32_line(version) {
+        take_u32_le(src, mut at, end)?
+    } else {
+        take_u16_le(src, mut at, end)?.to_u32()
+    }
+    if at != end {
+        fail TokenError {
+            kind: .InvalidMessageLength { token, length },
+            at: token_at,
+        }
+    }
+    (ServerMessage { number, state, class, message, server_name, proc_name, line }, end)
+}
+
+priv fn parse_packet_size(src: [u8], mut at: u64, end: u64) -> (u64, u64) fails { TokenError } {
+    let chars = take_u8(src, mut at, end)?.to_u64()
+    let bytes = chars * 2u64
+    need_range(src, at, bytes, end)?
+    if chars == 0u64 || chars > 5u64 {
+        fail TokenError { kind: .InvalidPacketSize, at }
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < chars {
+        let lo = src[at + i * 2u64]
+        let hi = src[at + i * 2u64 + 1u64]
+        if hi != 0u8 || lo < 48u8 || lo > 57u8 {
+            fail TokenError { kind: .InvalidPacketSize, at: at + i * 2u64 }
+        }
+        value = value * 10u64 + (lo - 48u8).to_u64()
+        i += 1u64
+    }
+    at += bytes
+    if value < MIN_PACKET_SIZE || value > MAX_PACKET_SIZE {
+        fail TokenError { kind: .PacketSizeOutOfRange { value }, at }
+    }
+    (value, chars)
+}
+
+priv fn text_has_control(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn parse_routing(
+    src: [u8],
+    mut at: u64,
+    change_end: u64,
+    enhanced: bool,
+    token_at: u64,
+) -> (LoginRoute, u64) fails { TokenError } {
+    let data_len_at = at
+    let data_len = take_u16_le(src, mut at, change_end)?.to_u64()
+    if data_len < 5u64 || data_len > change_end - at {
+        fail TokenError { kind: .InvalidRoutingLength { length: data_len }, at: data_len_at }
+    }
+    let route_end = at + data_len
+    let protocol = take_u8(src, mut at, route_end)?
+    if protocol != 0u8 {
+        fail TokenError { kind: .UnsupportedRoutingProtocol { protocol }, at: token_at }
+    }
+    let port = take_u16_le(src, mut at, route_end)?
+    if port == 0u16 {
+        fail TokenError { kind: .InvalidRoutingPort, at: token_at }
+    }
+    let server_chars = take_u16_le(src, mut at, route_end)?.to_u64()
+    if server_chars == 0u64 {
+        fail TokenError { kind: .EmptyRoutingServer, at: token_at }
+    }
+    if server_chars > MAX_ROUTING_SERVER_CHARS {
+        fail TokenError {
+            kind: .RoutingServerTooLong { chars: server_chars, limit: MAX_ROUTING_SERVER_CHARS },
+            at: token_at,
+        }
+    }
+    let server = decode_utf16_units(src, at, server_chars, route_end, TOKEN_ENVCHANGE, 5u8, 65_535u64)?
+    at += server_chars * 2u64
+    if text_has_control(server) {
+        fail TokenError { kind: .InvalidRoutingServerChars, at: token_at }
+    }
+    let database: Option<str> = .None
+    if enhanced {
+        let db_chars = take_u16_le(src, mut at, route_end)?.to_u64()
+        if db_chars == 0u64 {
+            fail TokenError { kind: .EmptyRoutingDatabase, at: token_at }
+        }
+        if db_chars > MAX_ROUTING_DATABASE_CHARS {
+            fail TokenError {
+                kind: .RoutingDatabaseTooLong { chars: db_chars, limit: MAX_ROUTING_DATABASE_CHARS },
+                at: token_at,
+            }
+        }
+        let db = decode_utf16_units(src, at, db_chars, route_end, TOKEN_ENVCHANGE, 6u8, 65_535u64)?
+        at += db_chars * 2u64
+        if text_has_control(db) {
+            fail TokenError { kind: .InvalidRoutingDatabaseChars, at: token_at }
+        }
+        database = .Some(db)
+    }
+    if at != route_end {
+        fail TokenError { kind: .InvalidRoutingLength { length: data_len }, at: data_len_at }
+    }
+    (LoginRoute { protocol, port, server, database, enhanced }, data_len)
+}
+
+priv fn transaction_descriptor_of(bytes: [u8], at: u64) -> u64 fails { TokenError } {
+    if bytes.len() != 8u64 {
+        fail TokenError { kind: .InvalidEnvChangeLength { change_type: ENV_BEGIN_TRANSACTION }, at }
+    }
+    let lo = std.bytes.load_u32_le(bytes, 0u64).to_u64()
+    let hi = std.bytes.load_u32_le(bytes, 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Decode one ENVCHANGE token. `at` points at the 0xE3 token byte; returns the
+/// structured change and the stream offset after its payload.
+pub fn decode_envchange_token(
+    src: [u8],
+    mut at: u64,
+    end: u64,
+    max_value_bytes: u64,
+) -> (EnvChange, u64) fails { TokenError } {
+    let token_at = at
+    let token = take_u8(src, mut at, end)?
+    if token != TOKEN_ENVCHANGE {
+        fail TokenError { kind: .UnexpectedToken { expected: TOKEN_ENVCHANGE, got: token }, at: token_at }
+    }
+    let length = take_u16_le(src, mut at, end)?.to_u64()
+    if length < 1u64 {
+        fail TokenError { kind: .InvalidEnvChangeLength { change_type: 0u8 }, at: token_at }
+    }
+    need_range(src, at, length, end)?
+    let change_end = at + length
+    let change_type = take_u8(src, mut at, change_end)?
+    let mut_txn: Option<u64> = .None
+    let mut_packet: Option<u64> = .None
+    let mut_route: Option<LoginRoute> = .None
+    let value: EnvChangeValue = match change_type {
+        ENV_DATABASE | ENV_LANGUAGE | ENV_CHARSET | ENV_SORT_LID => {
+            let (new, _) = read_b_varchar(src, mut at, change_end, TOKEN_ENVCHANGE, 7u8, max_value_bytes)?
+            let (old, _) = read_b_varchar(src, mut at, change_end, TOKEN_ENVCHANGE, 8u8, max_value_bytes)?
+            EnvChangeValue.Text { new, old }
+        }
+        ENV_PACKET_SIZE => {
+            let (size, _) = parse_packet_size(src, mut at, change_end)?
+            let (old, _) = read_b_varchar(src, mut at, change_end, TOKEN_ENVCHANGE, 8u8, max_value_bytes)?
+            mut_packet = .Some(size)
+            EnvChangeValue.PacketSize { size, old }
+        }
+        ENV_SORT_FLAGS | ENV_SQL_COLLATION => {
+            let new = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            let old = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            EnvChangeValue.Bytes { new, old }
+        }
+        ENV_BEGIN_TRANSACTION => {
+            let new = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            let old = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            if new.len() != 8u64 || old.len() != 0u64 {
+                fail TokenError { kind: .InvalidEnvChangeLength { change_type }, at: token_at }
+            }
+            let desc = transaction_descriptor_of(new.view_of(), token_at)?
+            mut_txn = .Some(desc)
+            EnvChangeValue.Bytes { new, old }
+        }
+        ENV_COMMIT_TRANSACTION | ENV_ROLLBACK_TRANSACTION => {
+            let new = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            let old = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            if new.len() != 0u64 || old.len() != 8u64 {
+                fail TokenError { kind: .InvalidEnvChangeLength { change_type }, at: token_at }
+            }
+            let desc = transaction_descriptor_of(old.view_of(), token_at)?
+            mut_txn = .Some(desc)
+            EnvChangeValue.Bytes { new, old }
+        }
+        ENV_ENLIST_DTC | ENV_DEFECT_TRANSACTION | ENV_TRANSACTION_ENDED | ENV_RESET_CONNECTION_ACK => {
+            let new = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            let old = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            EnvChangeValue.Bytes { new, old }
+        }
+        ENV_MIRRORING_PARTNER | ENV_USER_INSTANCE => {
+            let (new, _) = read_b_varchar(src, mut at, change_end, TOKEN_ENVCHANGE, 7u8, max_value_bytes)?
+            let (old, old_chars) = read_b_varchar(src, mut at, change_end, TOKEN_ENVCHANGE, 8u8, max_value_bytes)?
+            if old_chars != 0u64 {
+                fail TokenError { kind: .InvalidEnvChangeOldValue { change_type }, at: token_at }
+            }
+            EnvChangeValue.Text { new, old }
+        }
+        ENV_ROUTING | ENV_ENHANCED_ROUTING => {
+            let (route, _) = parse_routing(
+                src, mut at, change_end, change_type == ENV_ENHANCED_ROUTING, token_at,
+            )?
+            let old = take_u16_le(src, mut at, change_end)?
+            if old != 0u16 {
+                fail TokenError { kind: .InvalidRoutingOldValue, at: token_at }
+            }
+            mut_route = .Some(route.clone())
+            EnvChangeValue.Routing { route }
+        }
+        _ => {
+            let data = token_copy_bytes(src[at..change_end])
+            at = change_end
+            EnvChangeValue.Raw { data }
+        }
+    }
+    if at != change_end {
+        fail TokenError { kind: .InvalidEnvChangeLength { change_type }, at: token_at }
+    }
+    (
+        EnvChange {
+            change_type,
+            value,
+            transaction_descriptor: mut_txn,
+            packet_size: mut_packet,
+            route: mut_route,
+        },
+        change_end,
+    )
+}
+
+/// Decode a LOGINACK token. Kept here for reuse by login-reply validation.
+pub fn decode_login_ack(src: [u8], mut at: u64, end: u64) -> (LoginAck, u64) fails { TokenError } {
+    let token_at = at
+    let length = take_u16_le(src, mut at, end)?.to_u64()
+    if length < 10u64 || (length - 10u64) % 2u64 != 0u64 {
+        fail TokenError { kind: .InvalidMessageLength { token: TOKEN_LOGINACK, length }, at: token_at }
+    }
+    need_range(src, at, length, end)?
+    let ack_end = at + length
+    let interface_code = take_u8(src, mut at, ack_end)?
+    let interface: LoginInterface = match interface_code {
+        0u8 => .SqlDefault,
+        1u8 => .SqlTsql,
+        _ => fail TokenError {
+            kind: .UnexpectedToken { expected: 0u8, got: interface_code },
+            at: token_at,
+        },
+    }
+    let tds_version = take_u32_be(src, mut at, ack_end)?
+    let expected_chars = (length - 10u64) / 2u64
+    let prog_chars = take_u8(src, mut at, ack_end)?.to_u64()
+    if prog_chars != expected_chars {
+        fail TokenError { kind: .InvalidMessageLength { token: TOKEN_LOGINACK, length }, at: token_at }
+    }
+    let _ = decode_utf16_units(src, at, prog_chars, ack_end, TOKEN_LOGINACK, 4u8, 65_535u64)?
+    at += prog_chars * 2u64
+    let prog_major = take_u8(src, mut at, ack_end)?
+    let prog_minor = take_u8(src, mut at, ack_end)?
+    let build_hi = take_u8(src, mut at, ack_end)?.to_u16()
+    let build_lo = take_u8(src, mut at, ack_end)?.to_u16()
+    if at != ack_end {
+        fail TokenError { kind: .InvalidMessageLength { token: TOKEN_LOGINACK, length }, at: token_at }
+    }
+    (
+        LoginAck {
+            interface,
+            tds_version,
+            prog_name_chars: prog_chars,
+            prog_major,
+            prog_minor,
+            prog_build: build_hi * 256u16 + build_lo,
+        },
+        ack_end,
+    )
+}
+
+/// LOGINACK Interface values (MS-TDS 2.2.7.14).
+@derive(Copy, Eq, Show)
+pub enum LoginInterface {
+    SqlDefault
+    SqlTsql
+}
+
+/// Decode the one-byte LOGINACK Interface value.
+pub fn LoginInterface.from_code(code: u8) -> Option<LoginInterface> {
+    match code {
+        0 => .Some(.SqlDefault),
+        1 => .Some(.SqlTsql),
+        _ => .None,
+    }
+}
+
+/// Encode a LOGINACK Interface value.
+pub fn LoginInterface.code(i: LoginInterface) -> u8 {
+    match i {
+        .SqlDefault => 0,
+        .SqlTsql => 1,
+    }
+}
+
+/// Validated LOGINACK metadata. The server program name text is validated as
+/// UTF-16 and only its character count is retained.
+@derive(Copy, Eq, Show)
+pub struct LoginAck {
+    pub interface: LoginInterface
+    pub tds_version: u32
+    pub prog_name_chars: u64
+    pub prog_major: u8
+    pub prog_minor: u8
+    pub prog_build: u16
+}

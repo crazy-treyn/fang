@@ -1,0 +1,452 @@
+/// Pure bounded decoder for TDS 7.4 SQL-auth and TDS 8.0 Entra login replies.
+///
+/// The input is the reassembled TabularResult (packet type 0x04) token stream
+/// only; it does not include the TDS packet header. ERROR/INFO tokens are
+/// returned as structured [[ServerMessage]] values with full text, numeric
+/// fields and line numbers. LOGINACK, FEATUREEXTACK/FEDAUTH, ENVCHANGE
+/// (including transaction descriptors and routing) and DONE are validated.
+namespace fang.tds
+
+/// Login reply constants retained for callers.
+pub const LOGIN_REPLY_TOKEN_ERROR: u8 = TOKEN_ERROR
+pub const LOGIN_REPLY_TOKEN_INFO: u8 = TOKEN_INFO
+pub const LOGIN_REPLY_TOKEN_LOGINACK: u8 = TOKEN_LOGINACK
+pub const LOGIN_REPLY_TOKEN_FEATUREEXTACK: u8 = TOKEN_FEATUREEXTACK
+pub const LOGIN_REPLY_TOKEN_ENVCHANGE: u8 = TOKEN_ENVCHANGE
+pub const LOGIN_REPLY_TOKEN_DONE: u8 = TOKEN_DONE
+
+/// FEDAUTH FeatureId and the FEATUREEXTACK option terminator.
+pub const LOGIN_REPLY_FEATURE_FEDAUTH: u8 = 0x02
+pub const LOGIN_REPLY_FEATURE_TERMINATOR: u8 = 0xFF
+
+/// TDS wire versions accepted in LOGINACK (big-endian on the wire).
+pub const LOGIN_REPLY_TDS80_VERSION: u32 = 0x0800_0000
+pub const LOGIN_REPLY_TDS74_VERSION: u32 = 0x7400_0004
+
+/// Size of a PRELOGIN/FEDAUTH nonce echoed in the FEDAUTH acknowledgement.
+pub const LOGIN_REPLY_NONCE_LEN: u64 = 32
+
+/// Maximum Security Token acknowledgement payload allowed by MS-TDS.
+pub const LOGIN_REPLY_MAX_FEATURE_ACK_DATA: u64 = 32
+
+/// Expected client-side PRELOGIN NONCEOPT value. For the FEDAUTH Security
+/// Token library, FEATUREEXTACK's FEDAUTH data MUST be absent when this is
+/// `None` and MUST be exactly this 32-byte nonce when it is `Some`.
+/// Set `require_fedauth` for strict Entra/Fabric logins.
+@derive(Eq, Show)
+pub struct LoginReplyExpectations {
+    pub client_nonce: Option<Vec<u8>> = .None
+    pub require_fedauth: bool = false
+}
+
+/// Validated FEDAUTH acknowledgement metadata for the Security Token library.
+@derive(Copy, Eq, Show)
+pub struct LoginFedAuthAck {
+    pub nonce_echoed: bool
+    pub data_bytes: u64
+}
+
+/// Validated final DONE token.
+@derive(Copy, Eq, Show)
+pub struct LoginDone {
+    pub raw_status: u16
+    pub cur_cmd: u16
+    pub row_count: u64
+}
+
+/// Successful login outcome distinguishes a usable session from a server
+/// directive to reconnect, or a server-reported failure (inspect `errors`).
+@derive(Eq, Show)
+pub enum LoginReplyOutcome {
+    Authenticated
+    Routing(LoginRoute)
+    Failed
+}
+
+/// Complete validated login reply.
+@derive(Eq, Show)
+pub struct LoginReply {
+    pub outcome: LoginReplyOutcome
+    pub login_ack: Option<LoginAck>
+    pub fed_auth_ack: Option<LoginFedAuthAck>
+    pub done: LoginDone
+    pub errors: Vec<ServerMessage>
+    pub info: Vec<ServerMessage>
+    pub env_changes: Vec<EnvChange>
+    pub packet_size: Option<u64>
+    pub transaction_descriptor: u64 = 0
+}
+
+/// Explicit fail-closed error kinds. Structural errors never carry
+/// server-supplied text; `at` is a zero-based byte offset in the token stream.
+@derive(Copy, Eq, Show)
+pub enum LoginReplyErrorKind {
+    Empty
+    BadInputLimit { limit: u64 }
+    BadValueLimit { limit: u64 }
+    BadExpectedNonceLength { length: u64 }
+    InputTooLarge { bytes: u64, limit: u64 }
+    Truncated { need: u64, left: u64 }
+    TruncatedExpectedNonce { token: u8 }
+    MissingDone
+    TokenAfterDone { token: u8 }
+    MissingLoginAck
+    DuplicateLoginAck
+    FeatureExtAckBeforeLoginAck
+    InvalidLoginAckLength { length: u64 }
+    InvalidInterface { value: u8 }
+    UnsupportedTdsVersion { version: u32 }
+    MissingFeatureExtAck
+    DuplicateFeatureExtAck
+    MissingFeatureAckTerminator
+    ReservedFeatureId { feature_id: u8 }
+    UnsupportedFeatureId { feature_id: u8 }
+    DuplicateFeatureId { feature_id: u8 }
+    FeatureAckDataTooLarge { length: u64, limit: u64 }
+    MissingFedAuthAck
+    InvalidFedAuthAckLength { length: u64, expected: u64 }
+    FedAuthNonceMismatch
+    UnsupportedToken { token: u8 }
+    MalformedToken { cause: TokenErrorKind }
+    InvalidDoneStatus { status: u16 }
+    DoneNotFinal { status: u16 }
+    DoneError { status: u16 }
+    DoneAttention { status: u16 }
+    RoutingBeforeLoginAck
+    MultipleRouting
+}
+
+/// A bounded login reply error and its token-stream byte offset.
+@derive(Copy, Eq, Show)
+pub struct LoginReplyError {
+    pub kind: LoginReplyErrorKind
+    pub at: u64
+}
+
+priv fn login_reply_from_token(e: TokenError) -> LoginReplyError {
+    LoginReplyError { kind: .MalformedToken { cause: e.kind }, at: e.at }
+}
+
+pub fn login_reply_check_limits(limits: fang.core.Limits) fails { LoginReplyError } {
+    if limits.max_response_bytes == 0u64 {
+        fail LoginReplyError { kind: .BadInputLimit { limit: limits.max_response_bytes }, at: 0 }
+    }
+    if limits.max_value_bytes == 0u64 {
+        fail LoginReplyError { kind: .BadValueLimit { limit: limits.max_value_bytes }, at: 0 }
+    }
+}
+
+priv fn login_reply_parse_done(
+    src: [u8],
+    at: u64,
+) -> LoginDone fails { LoginReplyError } {
+    let left = if at <= src.len() { src.len() - at } else { 0u64 }
+    if left < 12u64 {
+        fail LoginReplyError { kind: .Truncated { need: 12u64, left }, at }
+    }
+    let raw_status = std.bytes.load_u16_le(src, at)
+    let cur_cmd = std.bytes.load_u16_le(src, at + 2u64)
+    let row_count = std.bytes.load_u64_le(src, at + 4u64)
+    LoginDone { raw_status, cur_cmd, row_count }
+}
+
+priv fn login_reply_parse_feature_ack(
+    src: [u8],
+    mut at: u64,
+    token_at: u64,
+    expect: LoginReplyExpectations,
+) -> (LoginFedAuthAck, u64) fails { LoginReplyError } {
+    let saw_fedauth = false
+    let nonce_echoed = false
+    let data_bytes: u64 = 0
+    while true {
+        if at >= src.len() {
+            fail LoginReplyError { kind: .MissingFeatureAckTerminator, at }
+        }
+        let feature_at = at
+        let feature_id = src[at]
+        at += 1u64
+        if feature_id == LOGIN_REPLY_FEATURE_TERMINATOR {
+            break
+        }
+        if feature_id == 0u8 {
+            fail LoginReplyError { kind: .ReservedFeatureId { feature_id }, at: feature_at }
+        }
+        if feature_id != LOGIN_REPLY_FEATURE_FEDAUTH {
+            fail LoginReplyError { kind: .UnsupportedFeatureId { feature_id }, at: feature_at }
+        }
+        if saw_fedauth {
+            fail LoginReplyError { kind: .DuplicateFeatureId { feature_id }, at: feature_at }
+        }
+        if at + 4u64 > src.len() {
+            let left = src.len() - at
+            fail LoginReplyError { kind: .Truncated { need: 4u64, left }, at }
+        }
+        let length = std.bytes.load_u32_le(src, at).to_u64()
+        at += 4u64
+        if length > LOGIN_REPLY_MAX_FEATURE_ACK_DATA {
+            fail LoginReplyError {
+                kind: .FeatureAckDataTooLarge { length, limit: LOGIN_REPLY_MAX_FEATURE_ACK_DATA },
+                at: feature_at,
+            }
+        }
+        if at + length > src.len() {
+            let left = src.len() - at
+            fail LoginReplyError { kind: .Truncated { need: length, left }, at }
+        }
+        if expect.client_nonce is .Some(nonce) {
+            if length != LOGIN_REPLY_NONCE_LEN {
+                fail LoginReplyError {
+                    kind: .InvalidFedAuthAckLength { length, expected: LOGIN_REPLY_NONCE_LEN },
+                    at: feature_at,
+                }
+            }
+            let i: u64 = 0
+            while i < LOGIN_REPLY_NONCE_LEN {
+                if src[at + i] != nonce[i] {
+                    fail LoginReplyError { kind: .FedAuthNonceMismatch, at: feature_at }
+                }
+                i += 1u64
+            }
+            nonce_echoed = true
+        } else {
+            if length != 0u64 {
+                fail LoginReplyError {
+                    kind: .InvalidFedAuthAckLength { length, expected: 0u64 },
+                    at: feature_at,
+                }
+            }
+            nonce_echoed = false
+        }
+        at += length
+        data_bytes = length
+        saw_fedauth = true
+    }
+    if !saw_fedauth {
+        fail LoginReplyError { kind: .MissingFedAuthAck, at: token_at }
+    }
+    (LoginFedAuthAck { nonce_echoed, data_bytes }, at)
+}
+
+priv fn login_reply_validate_done(done: LoginDone, at: u64) fails { LoginReplyError } {
+    let status = done.raw_status
+    if (status & 0x0001u16) != 0u16 {
+        fail LoginReplyError { kind: .DoneNotFinal { status }, at }
+    }
+    if (status & 0x0020u16) != 0u16 {
+        fail LoginReplyError { kind: .DoneAttention { status }, at }
+    }
+    if (status & 0x0002u16) != 0u16 || (status & 0x0100u16) != 0u16 {
+        fail LoginReplyError { kind: .DoneError { status }, at }
+    }
+    if (status & 0xFFEFu16) != 0u16 {
+        fail LoginReplyError { kind: .InvalidDoneStatus { status }, at }
+    }
+}
+
+/// Decode and validate a TDS 7.4 SQL-auth or TDS 8.0 Entra access-token login
+/// reply. ERROR and INFO tokens are returned structurally; a server error
+/// yields `LoginReplyOutcome.Failed` with `errors` populated instead of an
+/// opaque parse failure.
+pub fn login_reply_decode(
+    src: [u8],
+    limits: fang.core.Limits,
+    expect: LoginReplyExpectations,
+) -> LoginReply fails { LoginReplyError } {
+    login_reply_check_limits(limits)?
+    if expect.client_nonce is .Some(nonce) {
+        if nonce.len() != LOGIN_REPLY_NONCE_LEN {
+            fail LoginReplyError {
+                kind: .BadExpectedNonceLength { length: nonce.len() },
+                at: 0,
+            }
+        }
+    }
+    if src.len() == 0u64 {
+        fail LoginReplyError { kind: .Empty, at: 0 }
+    }
+    if src.len() > limits.max_response_bytes {
+        fail LoginReplyError {
+            kind: .InputTooLarge { bytes: src.len(), limit: limits.max_response_bytes },
+            at: 0,
+        }
+    }
+
+    let login_ack: Option<LoginAck> = .None
+    let fed_auth_ack: Option<LoginFedAuthAck> = .None
+    let done: Option<LoginDone> = .None
+    let done_at: u64 = 0
+    let errors: Vec<ServerMessage> = []
+    let info: Vec<ServerMessage> = []
+    let env_changes: Vec<EnvChange> = []
+    let packet_size: Option<u64> = .None
+    let transaction_descriptor: u64 = 0
+    let routing: Option<LoginRoute> = .None
+    let saw_routing = false
+    let saw_done = false
+    let at: u64 = 0
+
+    while at < src.len() {
+        if saw_done {
+            fail LoginReplyError { kind: .TokenAfterDone { token: src[at] }, at }
+        }
+        let token_at = at
+        let token = src[at]
+        at += 1u64
+        match token {
+            TOKEN_INFO => {
+                let parsed = try {
+                    decode_message_token(src, mut at, token, .Tds74, limits.max_value_bytes)?
+                } catch {
+                    e => fail login_reply_from_token(e),
+                }
+                let (message, next) = parsed
+                at = next
+                info.push(message)
+            }
+            TOKEN_ERROR => {
+                let parsed = try {
+                    decode_message_token(src, mut at, token, .Tds74, limits.max_value_bytes)?
+                } catch {
+                    e => fail login_reply_from_token(e),
+                }
+                let (message, next) = parsed
+                at = next
+                errors.push(message)
+            }
+            TOKEN_LOGINACK => {
+                if login_ack is .Some(_) {
+                    fail LoginReplyError { kind: .DuplicateLoginAck, at: token_at }
+                }
+                let parsed = try {
+                    decode_login_ack(src, mut at, src.len())?
+                } catch {
+                    e => fail login_reply_from_token(e),
+                }
+                let (ack, next) = parsed
+                at = next
+                if ack.tds_version != LOGIN_REPLY_TDS80_VERSION
+                    && ack.tds_version != LOGIN_REPLY_TDS74_VERSION
+                {
+                    fail LoginReplyError {
+                        kind: .UnsupportedTdsVersion { version: ack.tds_version },
+                        at: token_at,
+                    }
+                }
+                login_ack = .Some(ack)
+            }
+            TOKEN_FEATUREEXTACK => {
+                if login_ack is .None {
+                    fail LoginReplyError { kind: .FeatureExtAckBeforeLoginAck, at: token_at }
+                }
+                if fed_auth_ack is .Some(_) {
+                    fail LoginReplyError { kind: .DuplicateFeatureExtAck, at: token_at }
+                }
+                let parsed = login_reply_parse_feature_ack(src, mut at, token_at, expect)?
+                let (ack, next) = parsed
+                at = next
+                fed_auth_ack = .Some(ack)
+            }
+            TOKEN_ENVCHANGE => {
+                let parsed = try {
+                    decode_envchange_token(src, mut token_at, src.len(), limits.max_value_bytes)?
+                } catch {
+                    e => fail login_reply_from_token(e),
+                }
+                let (change, next) = parsed
+                at = next
+                if change.route is .Some(route) {
+                    if login_ack is .None {
+                        fail LoginReplyError { kind: .RoutingBeforeLoginAck, at: token_at }
+                    }
+                    if saw_routing {
+                        fail LoginReplyError { kind: .MultipleRouting, at: token_at }
+                    }
+                    routing = .Some(route.clone())
+                    saw_routing = true
+                }
+                if change.packet_size is .Some(size) {
+                    packet_size = .Some(size)
+                }
+                if change.transaction_descriptor is .Some(desc) {
+                    if change.change_type == ENV_BEGIN_TRANSACTION {
+                        transaction_descriptor = desc
+                    } else if change.change_type == ENV_COMMIT_TRANSACTION
+                        || change.change_type == ENV_ROLLBACK_TRANSACTION
+                    {
+                        transaction_descriptor = 0u64
+                    }
+                }
+                env_changes.push(change)
+            }
+            TOKEN_DONE => {
+                let parsed = login_reply_parse_done(src, at)?
+                done = .Some(parsed)
+                done_at = token_at
+                at += 12u64
+                saw_done = true
+            }
+            _ => fail LoginReplyError { kind: .UnsupportedToken { token }, at: token_at },
+        }
+    }
+
+    let final_done = match done {
+        .Some(value) => value,
+        .None => fail LoginReplyError { kind: .MissingDone, at: src.len() },
+    }
+    if (final_done.raw_status & 0x0002u16) != 0u16
+        || (final_done.raw_status & 0x0100u16) != 0u16
+        || errors.len() > 0u64
+    {
+        // Return structured login failure errors to the caller.
+        login_reply_validate_failure_done(final_done, done_at)?
+        return LoginReply {
+            outcome: .Failed,
+            login_ack,
+            fed_auth_ack,
+            done: final_done,
+            errors,
+            info,
+            env_changes,
+            packet_size,
+            transaction_descriptor,
+        }
+    }
+
+    login_reply_validate_done(final_done, done_at)?
+    if login_ack is .None {
+        fail LoginReplyError { kind: .MissingLoginAck, at: src.len() }
+    }
+    if expect.require_fedauth && fed_auth_ack is .None {
+        fail LoginReplyError { kind: .MissingFeatureExtAck, at: src.len() }
+    }
+    let outcome = match routing {
+        .Some(route) => LoginReplyOutcome.Routing(route),
+        .None => LoginReplyOutcome.Authenticated,
+    }
+    LoginReply {
+        outcome,
+        login_ack,
+        fed_auth_ack,
+        done: final_done,
+        errors,
+        info,
+        env_changes,
+        packet_size,
+        transaction_descriptor,
+    }
+}
+
+priv fn login_reply_validate_failure_done(done: LoginDone, at: u64) fails { LoginReplyError } {
+    let status = done.raw_status
+    if (status & 0x0001u16) != 0u16 {
+        fail LoginReplyError { kind: .DoneNotFinal { status }, at }
+    }
+    if (status & 0x0020u16) != 0u16 {
+        fail LoginReplyError { kind: .DoneAttention { status }, at }
+    }
+    // Only ERROR, SRVERROR and DONE_COUNT are allowed on a failed login DONE.
+    if (status & 0xFEEDu16) != 0u16 {
+        fail LoginReplyError { kind: .InvalidDoneStatus { status }, at }
+    }
+}
