@@ -1,0 +1,11 @@
+.blood/
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+__pycache__/
+.pytest_cache/
+tmp/
