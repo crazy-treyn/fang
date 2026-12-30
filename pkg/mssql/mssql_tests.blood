@@ -333,6 +333,35 @@ test "TDS 7.4 mandatory verified TLS upgrade loopback authenticates and queries"
     }
 }
 
+test "TDS 7.4 mandatory TLS sends multi-packet SQL batches one TDS packet per TLS record" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (server, port) = start_mock(1u8, 0u16, "")?
+        defer { assert wait_mock(move server) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port,
+            database: "master",
+            auth: Auth.Sql { user: "sa", password: "s3cret-password" },
+            encryption: .MandatoryTds74,
+            ca_pem,
+            follow_routing: false,
+        }
+        let session = open(config)?
+        {
+            defer close(move session)
+            // > 6,000 ASCII chars -> > 12,000 UTF-16LE bytes -> 3+ TDS packets!
+            let pad = ""
+            for _ in 0..300 { pad.push("0123456789abcdefghij") }
+            let big_sql = "SELECT 42 AS v /* $pad */"
+            let batch = query(mut session, big_sql)?
+            assert batch.sets.len() == 1u64
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+    }
+}
+
 test "TDS 8.0 strict SQL authentication loopback queries over ALPN tds/8.0" {
     provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
         std.sys.DnsTable.set("localhost", ["127.0.0.1"])

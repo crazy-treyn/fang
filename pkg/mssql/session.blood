@@ -261,7 +261,7 @@ priv fn establish_tds74(
             fail e
         }
     }
-    let active = transport_write_keep(move transport, login_frame.view_of())?
+    let active = transport_write_packets_keep(move transport, login_frame.view_of(), DEFAULT_PACKET)?
     let received = recv_message_keep(move active, DEFAULT_PACKET, .Tds74, config.limits)?
     let RecvKeep { transport: ready, payload } = received
     finish_login(move ready, config, database, payload.view_of(), false)?
@@ -392,6 +392,15 @@ priv fn session_read(mut s: Session, mut out: [u8]) -> u64
     n
 }
 
+priv fn session_write_packets(mut s: Session, frame: [u8], packet_size: u64)
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    let taken = std.mem.replace<Transport>(mut s.transport, Transport.Closed)
+    let updated = transport_write_packets_keep(move taken, frame, packet_size)?
+    let previous = std.mem.replace<Transport>(mut s.transport, move updated)
+    transport_close(move previous)
+}
+
 priv fn session_send_payload(
     mut s: Session,
     kind: fang.tds.PacketType,
@@ -401,7 +410,7 @@ priv fn session_send_payload(
     limits: fang.core.Limits,
 ) needs { fang.tls.FangTls } fails { fang.core.Error } {
     let frame = encode_frame(kind, payload, packet_size, version, limits)?
-    session_write(mut s, frame.view_of())?
+    session_write_packets(mut s, frame.view_of(), packet_size)?
 }
 
 priv fn session_recv_payload(mut s: Session) -> Vec<u8>
@@ -575,7 +584,7 @@ pub fn query(mut s: Session, sql: str) -> fang.tds.ResultBatch
     ) catch {
         e => fail session_poison_error(mut s, map_sql_batch_error(e)),
     }
-    session_write(mut s, frame.view_of()) catch {
+    session_write_packets(mut s, frame.view_of(), s.packet_size) catch {
         e => fail session_poison_error(mut s, e),
     }
     let payload = session_recv_payload(mut s) catch {

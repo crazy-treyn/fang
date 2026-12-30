@@ -87,6 +87,34 @@ priv fn encode_frame(
     }
 }
 
+/// Write a framed TDS message one TDS packet at a time so each TLS record stays
+/// within the negotiated TDS packet size (MS-TDS 7.4 SQL Server drops the socket
+/// if a single TLS record exceeds the negotiated packet size).
+priv fn transport_write_packets_keep(
+    move t: Transport,
+    frame: [u8],
+    packet_size: u64,
+) -> Transport
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    let active = t
+    let off: u64 = 0u64
+    while off < frame.len() {
+        if frame.len() - off < fang.tds.HEADER_LEN {
+            transport_close(move active)
+            fail fang.core.Error.new(.Protocol, "truncated TDS packet while sending")
+        }
+        let pkt_len = std.bytes.load_u16_be(frame, off + 2u64).to_u64()
+        if pkt_len < fang.tds.HEADER_LEN || pkt_len > packet_size || off + pkt_len > frame.len() {
+            transport_close(move active)
+            fail fang.core.Error.new(.Protocol, "invalid TDS packet length while sending")
+        }
+        active = transport_write_keep(move active, frame[off..off + pkt_len])?
+        off += pkt_len
+    }
+    active
+}
+
 priv fn send_frame_keep(
     move t: Transport,
     kind: fang.tds.PacketType,
@@ -101,7 +129,7 @@ priv fn send_frame_keep(
             fail e
         }
     }
-    transport_write_keep(move t, frame.view_of())?
+    transport_write_packets_keep(move t, frame.view_of(), packet_size)?
 }
 
 priv fn recv_message_keep(
