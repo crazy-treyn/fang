@@ -1,6 +1,6 @@
 # fang
 
-Pure-Blood database and cloud warehouse drivers — selectively pulled by subpackage path, lockstep-tagged, and built for Blood `0.0.26+`.
+Pure-Blood database and cloud warehouse drivers — selectively pulled by subpackage path, lockstep-tagged, and built for Blood `0.0.28+`.
 
 ## Packages
 
