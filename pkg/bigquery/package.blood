@@ -1,0 +1,21 @@
+/// Pure-Blood Google BigQuery REST v2 JSON + OAuth2/RS256 JWT client.
+///
+/// Supports service-account JWT (RS256) token exchange with cached Bearer
+/// tokens, pre-acquired Bearer tokens, and anonymous loopback-only emulator
+/// access. Query pagination, incomplete-job polling, metadata lookups and
+/// BigQuery error mapping enforce caller-configurable limits and redact
+/// secrets from diagnostics.
+Package {
+    name: "fang.bigquery"
+    version: "0.1.0"
+    caps: [.Clock, .Net]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "fang.core" },
+        Dep {
+            name: "fang.tls"
+            caps: [.Clock, .Net]
+            allow_ffi: true
+        },
+    ]
+}

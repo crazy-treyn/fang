@@ -1,0 +1,226 @@
+/// Linear transport abstraction over verified TLS and raw TCP streams, plus
+/// bounded TDS message send/receive helpers.
+namespace fang.mssql
+
+priv linear enum Transport {
+    Closed
+    Plain(fang.tls.TcpStream)
+    Tls(fang.tls.Connection)
+}
+
+priv fn transport_close(move t: Transport) needs { fang.tls.FangTls } {
+    match move t {
+        .Closed => (),
+        .Plain(stream) => stream.close(),
+        .Tls(conn) => conn.close(),
+    }
+}
+
+priv fn transport_write_keep(move t: Transport, data: [u8]) -> Transport
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    match move t {
+        .Closed => fail fang.core.Error.new(.Protocol, "session transport is closed"),
+        .Plain(stream) => {
+            errdefer stream.close()
+            stream.write_all(data) catch {
+                e => fail map_tls_error(e),
+            }
+            Transport.Plain(stream)
+        }
+        .Tls(conn) => {
+            errdefer conn.close()
+            conn.write_all(data) catch {
+                e => fail map_tls_error(e),
+            }
+            Transport.Tls(conn)
+        }
+    }
+}
+
+priv fn transport_read_keep(move t: Transport, mut out: [u8]) -> (Transport, u64)
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    match move t {
+        .Closed => fail fang.core.Error.new(.Protocol, "session transport is closed"),
+        .Plain(stream) => {
+            errdefer stream.close()
+            let n = stream.read_some(mut out) catch {
+                e => fail map_tls_error(e),
+            }
+            (Transport.Plain(stream), n)
+        }
+        .Tls(conn) => {
+            errdefer conn.close()
+            let n = conn.read_some(mut out) catch {
+                e => fail map_tls_error(e),
+            }
+            (Transport.Tls(conn), n)
+        }
+    }
+}
+
+priv linear struct RecvKeep {
+    transport: Transport
+    payload: Vec<u8>
+}
+
+priv fn frame_limits(packet_size: u64, version: fang.tds.Version, limits: fang.core.Limits) -> fang.tds.Limits {
+    let base = fang.tds.Limits.from_core(limits)
+    fang.tds.Limits {
+        version,
+        packet_size,
+        max_message_bytes: base.max_message_bytes,
+        max_packets_per_message: base.max_packets_per_message,
+    }
+}
+
+priv fn encode_frame(
+    kind: fang.tds.PacketType,
+    payload: [u8],
+    packet_size: u64,
+    version: fang.tds.Version,
+    limits: fang.core.Limits,
+) -> Vec<u8> fails { fang.core.Error } {
+    fang.tds.encode_message(kind, payload, fang.tds.MessageOptions {}, frame_limits(packet_size, version, limits)) catch {
+        fang.tds.Error { .. } => fail fang.core.Error.new(.LimitExceeded, "TDS message exceeds configured protocol limits"),
+    }
+}
+
+priv fn send_frame_keep(
+    move t: Transport,
+    kind: fang.tds.PacketType,
+    payload: [u8],
+    packet_size: u64,
+    version: fang.tds.Version,
+    limits: fang.core.Limits,
+) -> Transport needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let frame = encode_frame(kind, payload, packet_size, version, limits) catch {
+        e => {
+            transport_close(move t)
+            fail e
+        }
+    }
+    transport_write_keep(move t, frame.view_of())?
+}
+
+priv fn recv_message_keep(
+    move t: Transport,
+    packet_size: u64,
+    version: fang.tds.Version,
+    limits: fang.core.Limits,
+) -> RecvKeep needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let decoder = fang.tds.Decoder.new(frame_limits(packet_size, version, limits)) catch {
+        fang.tds.Error { .. } => {
+            transport_close(move t)
+            fail fang.core.Error.new(.InvalidConfig, "invalid TDS decoder limits")
+        }
+    }
+    let buffer = std.bytes.Bytes.zeroed(8192u64)
+    let active = t
+    loop {
+        let pair = transport_read_keep(move active, mut buffer.slice_mut(0u64, 8192u64)) catch {
+            e => fail e,
+        }
+        let (next, n) = pair
+        active = next
+        if n == 0u64 {
+            transport_close(move active)
+            fail fang.core.Error.new(.Protocol, "connection closed before TDS reply completed")
+        }
+        let replies = decoder.push(buffer.view_of()[0..n]) catch {
+            fang.tds.Error { .. } => {
+                transport_close(move active)
+                fail fang.core.Error.new(.Protocol, "invalid TDS packet framing")
+            }
+        }
+        if replies.len() > 1u64 {
+            transport_close(move active)
+            fail fang.core.Error.new(.Protocol, "unexpected multiple TDS replies")
+        }
+        if replies.len() == 1u64 {
+            fang.tds.finish(decoder) catch {
+                fang.tds.Error { .. } => {
+                    transport_close(move active)
+                    fail fang.core.Error.new(.Protocol, "incomplete trailing TDS packet")
+                }
+            }
+            let owned = replies
+            let reply = owned.pop() catch {
+                std.NotFound { .. } => {
+                    transport_close(move active)
+                    fail fang.core.Error.new(.Protocol, "missing TDS reply")
+                }
+            }
+            if reply.kind != .TabularResult || reply.status.ignore_event
+                || reply.status.reset_connection || reply.status.reset_skip_tran
+            {
+                transport_close(move active)
+                fail fang.core.Error.new(.Protocol, "unexpected TDS reply packet")
+            }
+            if reply.payload.len() == 0u64 {
+                transport_close(move active)
+                fail fang.core.Error.new(.Protocol, "empty TDS reply payload")
+            }
+            return RecvKeep { transport: active, payload: reply.payload.clone() }
+        }
+    }
+}
+
+priv fn plain_send_frame(
+    mut stream: fang.tls.TcpStream,
+    kind: fang.tds.PacketType,
+    payload: [u8],
+    packet_size: u64,
+    version: fang.tds.Version,
+    limits: fang.core.Limits,
+) needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let frame = encode_frame(kind, payload, packet_size, version, limits)?
+    stream.write_all(frame.view_of()) catch {
+        e => fail map_tls_error(e),
+    }
+}
+
+priv fn plain_recv_message(
+    mut stream: fang.tls.TcpStream,
+    packet_size: u64,
+    version: fang.tds.Version,
+    limits: fang.core.Limits,
+) -> Vec<u8> needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let decoder = fang.tds.Decoder.new(frame_limits(packet_size, version, limits)) catch {
+        fang.tds.Error { .. } => fail fang.core.Error.new(.InvalidConfig, "invalid TDS decoder limits"),
+    }
+    let buffer = std.bytes.Bytes.zeroed(8192u64)
+    loop {
+        let n = stream.read_some(mut buffer.slice_mut(0u64, 8192u64)) catch {
+            e => fail map_tls_error(e),
+        }
+        if n == 0u64 {
+            fail fang.core.Error.new(.Protocol, "connection closed before TDS reply completed")
+        }
+        let replies = decoder.push(buffer.view_of()[0..n]) catch {
+            fang.tds.Error { .. } => fail fang.core.Error.new(.Protocol, "invalid TDS packet framing"),
+        }
+        if replies.len() > 1u64 {
+            fail fang.core.Error.new(.Protocol, "unexpected multiple TDS replies")
+        }
+        if replies.len() == 1u64 {
+            fang.tds.finish(decoder) catch {
+                fang.tds.Error { .. } => fail fang.core.Error.new(.Protocol, "incomplete trailing TDS packet"),
+            }
+            let owned = replies
+            let reply = owned.pop() catch {
+                std.NotFound { .. } => fail fang.core.Error.new(.Protocol, "missing TDS reply"),
+            }
+            if reply.kind != .TabularResult || reply.status.ignore_event
+                || reply.status.reset_connection || reply.status.reset_skip_tran
+            {
+                fail fang.core.Error.new(.Protocol, "unexpected TDS reply packet")
+            }
+            if reply.payload.len() == 0u64 {
+                fail fang.core.Error.new(.Protocol, "empty TDS reply payload")
+            }
+            return reply.payload
+        }
+    }
+}

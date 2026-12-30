@@ -156,9 +156,10 @@ pub struct Response {
 ///   including PRELOGIN; the ENCRYPTION option is ignored.
 /// - `Mandatory` is TDS 7.x full-session encryption: ENCRYPTION ON/REQ is
 ///   required from both sides; no plaintext or login-only fallback exists.
-/// - `Optional` is TDS 7.x best-effort negotiation: the client requests OFF
-///   and accepts server OFF/NOT_SUP (plaintext), ON (TLS for LOGIN7 only) or
-///   REQ (full-session TLS). Callers must honor the returned protection.
+/// - `Optional` negotiates TDS 7.x with the client requesting OFF, but refuses
+///   server OFF/NOT_SUP (cleartext LOGIN7 is never permitted). Server REQ maps
+///   to full-session TLS; server ON maps to login-only TLS, which callers must
+///   either complete for LOGIN7 or refuse.
 @derive(Copy, Eq, Show)
 pub enum EncryptionPolicy {
     Strict
@@ -873,7 +874,9 @@ priv fn validate_session(
                 _ => fail PreloginError { kind: .InsecureClientEncryption, at: 0 },
             }
             match response.encryption {
-                .Some(.Off) | .Some(.NotSupported) => .NoTls,
+                .Some(.Off) | .Some(.NotSupported) => {
+                    fail PreloginError { kind: .InsecureServerEncryption, at: 0 }
+                }
                 .Some(.On) => .LoginOnlyTls,
                 .Some(.Required) => .FullSessionTls,
                 .Some(.ClientCertOff) | .Some(.ClientCertOn) | .Some(.ClientCertRequired) => {
@@ -917,8 +920,9 @@ pub fn validate_fabric_entra(
 }
 
 /// Validate a SQL Server PRELOGIN exchange under `Strict`, `Mandatory` or
-/// `Optional` encryption policy. `Optional` may return `NoTls`,
-/// `LoginOnlyTls`, or `FullSessionTls`; callers must honor the result.
+/// `Optional` encryption policy. `Optional` refuses cleartext OFF/NOT_SUP and
+/// may return `LoginOnlyTls` or `FullSessionTls`; callers must honor the result
+/// and never send LOGIN7 without encryption.
 pub fn validate_sql_prelogin(
     policy: EncryptionPolicy,
     request: Request,

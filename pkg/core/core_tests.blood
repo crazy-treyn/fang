@@ -63,12 +63,47 @@ test "redact handles urls, tokens, quotes and leaves plain text" {
     assert sanitized.kind == .Protocol
 }
 
+test "redact scrubs unterminated quotes, camel tokens, bearer, assertions and keys" {
+    let unterminated = redact("login failed password=\"hunter2")
+    assert !unterminated.contains("hunter2")
+    assert unterminated.contains("<redacted>")
+
+    let camel = redact("masterToken=abc123 accessToken: def456 refreshToken=ghi789")
+    assert !camel.contains("abc123")
+    assert !camel.contains("def456")
+    assert !camel.contains("ghi789")
+
+    let bare = redact("sent Bearer eyJhbGciOi.abc.def to server")
+    assert !bare.contains("eyJhbGciOi")
+    assert !bare.contains("abc.def")
+    assert bare.contains("Bearer <redacted>")
+
+    let auth_eq = redact("authorization=Bearer top-secret-token next=ok")
+    assert !auth_eq.contains("top-secret-token")
+    assert auth_eq.contains("authorization=<redacted>")
+
+    let assertion = redact("assertion=eyJzb21ldGhpbmc.sig")
+    assert !assertion.contains("eyJzb21ldGhpbmc")
+    let key = redact("private_key=\"-----BEGIN PRIVATE KEY-----\"")
+    assert !key.contains("BEGIN PRIVATE KEY")
+    let phrase = redact("passphrase=\"open sesame\"")
+    assert !phrase.contains("open sesame")
+
+    let multi_at = redact("https://user:p@ss@host.example/path?token=abc123")
+    assert !multi_at.contains("user:p@ss")
+    assert !multi_at.contains("p@ss")
+    assert !multi_at.contains("abc123")
+    assert multi_at.contains("@host.example/path")
+}
+
 test "limits defaults are positive and validate" {
     let limits = Limits {}
     assert limits.max_rows == DEFAULT_MAX_ROWS
     assert limits.max_columns == DEFAULT_MAX_COLUMNS
     assert limits.max_value_bytes == DEFAULT_MAX_VALUE_BYTES
     assert limits.max_response_bytes == DEFAULT_MAX_RESPONSE_BYTES
+    assert limits.max_result_sets == DEFAULT_MAX_RESULT_SETS
+    assert limits.max_result_cells == DEFAULT_MAX_RESULT_CELLS
     assert limits.connect_timeout_ms == DEFAULT_CONNECT_TIMEOUT_MS
     assert limits.io_timeout_ms == DEFAULT_IO_TIMEOUT_MS
     limits.check()?

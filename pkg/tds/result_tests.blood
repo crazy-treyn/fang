@@ -196,12 +196,17 @@ priv fn rt_env_txn(change_type: u8, descriptor: u64, begin: bool) -> Vec<u8> {
     rt_envchange_body(body)
 }
 
-priv fn rt_collation(utf8: bool) -> Vec<u8> {
+priv fn rt_collation_raw(word: u32, sort_id: u8) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(5u64)
-    let flags: u32 = if utf8 { 0x0400_0000u32 } else { 0u32 }
-    out.push_u32_le(flags)
-    out.push_byte(0u8)
+    out.push_u32_le(word)
+    out.push_byte(sort_id)
     out.into_vec()
+}
+
+priv fn rt_collation(utf8: bool) -> Vec<u8> {
+    // Latin1_General_CI_AS (LCID 0x0409, sort_id 0) with optional UTF-8 flag.
+    let word: u32 = if utf8 { 0x0400_0409u32 } else { 0x0000_0409u32 }
+    rt_collation_raw(word, 0u8)
 }
 
 priv fn rt_ushort_extra(max_len: u16, collation: Vec<u8>) -> Vec<u8> {
@@ -244,6 +249,25 @@ priv fn rt_plp_unknown(data: Vec<u8>) -> Vec<u8> {
     }
     out.push_u32_le(0u32)
     out.into_vec()
+}
+
+priv fn rt_money_bytes(raw: i64) -> Vec<u8> {
+    let mag = if raw < 0i64 { (-(raw + 1i64)).to_u64() + 1u64 } else { raw.to_u64() }
+    let bits = if raw < 0i64 { std.u64.MAX - mag + 1u64 } else { mag }
+    let hi = (bits >> 32u64) & 0xFFFF_FFFFu64
+    let lo = bits & 0xFFFF_FFFFu64
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u32_le(hi.to_u32())
+    out.push_u32_le(lo.to_u32())
+    out.into_vec()
+}
+
+priv fn rt_env_reset() -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(3u64)
+    body.push_byte(ENV_RESET_CONNECTION_ACK)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    rt_envchange_body(body)
 }
 
 priv fn rt_expect_error(src: [u8], limits: fang.core.Limits) -> ResultError {
@@ -291,7 +315,7 @@ test "result decodes fixed integer bit float money datetime and date types" {
         smoney_val,
     ])
     let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
-    let stream = rt_concat([meta, row, done])
+    let stream = rt_concat([meta, row, done.clone()])
     let batch = result_decode(stream.view_of(), fang.core.Limits {})?
     assert batch.sets.len() == 1u64
     assert batch.sets[0].columns.len() == 12u64
@@ -397,7 +421,7 @@ test "result decodes date time datetime2 datetimeoffset and time types" {
     let sdt_val = rt_concat([rt_u16_bytes(45304u16), rt_u16_bytes(825u16)])
     let row = rt_row([date_val, time_val, dt2_val, dto_val, dt_val, sdt_val])
     let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
-    let stream = rt_concat([meta, row, done])
+    let stream = rt_concat([meta, row, done.clone()])
     let batch = result_decode(stream.view_of(), fang.core.Limits {})?
     let vals = batch.sets[0].rows[0].values
     assert vals[0] == fang.core.Value.Date("2024-01-15")
@@ -650,11 +674,168 @@ test "result decodes NBCROW nulls and rejects malformed or over-limit streams" {
     let trailing = rt_concat([rt_metadata([rt_col("a", 0x38u8, [], 1u16)]), done.clone(), rt_b([0x00u8])])
     assert rt_expect_error(trailing.view_of(), fang.core.Limits {}).kind == ResultErrorKind.TrailingBytes { bytes: 1u64 }
 
-    // Non-UTF8 collation rejects non-ASCII varchar bytes.
-    let ascii_only = rt_concat([
+    // Non-UTF8 collations decode Windows-1252 single-byte bytes to UTF-8.
+    let cp1252 = rt_concat([
         rt_metadata([rt_col("v", 0xA7u8, rt_ushort_extra(8u16, rt_collation(false)), 1u16)]),
-        rt_row([rt_ushort_value(rt_b([0xC3u8, 0xA9]))]),
+        rt_row([rt_ushort_value(rt_b([0x63u8, 0x61, 0x66, 0xE9]))]),
+        done.clone(),
+    ])
+    let cp_batch = result_decode(cp1252.view_of(), fang.core.Limits {})?
+    assert cp_batch.sets[0].rows[0].values[0] == fang.core.Value.Str("café")
+}
+
+test "result decodes negative money, smallmoney, zero and i64.MIN boundaries" {
+    let cols: Vec<Vec<u8>> = [
+        rt_col("m", 0x3Cu8, [], 0u16),
+        rt_col("sm", 0x7Au8, [], 0u16),
+        rt_col("z", 0x3Cu8, [], 0u16),
+        rt_col("min", 0x3Cu8, [], 0u16),
+        rt_col("mn", 0x6Eu8, [8u8], 1u16),
+    ]
+    let meta = rt_metadata(cols)
+    let row = rt_row([
+        rt_money_bytes(-15_000i64),
+        rt_i32_bytes(-15_000i64),
+        rt_money_bytes(0i64),
+        rt_money_bytes(-9_223_372_036_854_775_808i64),
+        rt_concat([rt_b([8u8]), rt_money_bytes(-15_000i64)]),
+    ])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+    let stream = rt_concat([meta, row, done.clone()])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    let vals = batch.sets[0].rows[0].values
+    assert vals[0] == fang.core.Value.Decimal("-1.5000")
+    assert vals[1] == fang.core.Value.Decimal("-1.5000")
+    assert vals[2] == fang.core.Value.Decimal("0.0000")
+    assert vals[3] == fang.core.Value.Decimal("-922337203685477.5808")
+    assert vals[4] == fang.core.Value.Decimal("-1.5000")
+}
+
+test "result decodes Windows-1252 varchar and UTF-8 collation correctly" {
+    let cols: Vec<Vec<u8>> = [
+        rt_col("cp", 0xA7u8, rt_ushort_extra(16u16, rt_collation(false)), 0u16),
+        rt_col("utf", 0xA7u8, rt_ushort_extra(16u16, rt_collation(true)), 0u16),
+        rt_col("char", 0xAFu8, rt_ushort_extra(16u16, rt_collation(false)), 0u16),
+    ]
+    let meta = rt_metadata(cols)
+    let row = rt_row([
+        rt_ushort_value(rt_b([0x63u8, 0x61, 0x66, 0xE9, 0x20, 0x80, 0x20, 0x97, 0x20, 0xFF])),
+        rt_ushort_value(rt_b([0x63u8, 0x61, 0x66, 0xC3, 0xA9])),
+        rt_ushort_value(rt_b([0x80u8, 0x97])),
+    ])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+    let stream = rt_concat([meta, row, done.clone()])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    let vals = batch.sets[0].rows[0].values
+    assert vals[0] == fang.core.Value.Str("café € — ÿ")
+    assert vals[1] == fang.core.Value.Str("café")
+    assert vals[2] == fang.core.Value.Str("€—")
+
+    // SQL_Latin1_General_CP1_CI_AS (LCID 0x0409, sort_id 52) also decodes CP1252.
+    let sql_cp1 = rt_concat([
+        rt_metadata([rt_col("v", 0xA7u8, rt_ushort_extra(16u16, rt_collation_raw(0x0000_0409u32, 52u8)), 0u16)]),
+        rt_row([rt_ushort_value(rt_b([0x63u8, 0x61, 0x66, 0xE9]))]),
+        done.clone(),
+    ])
+    assert result_decode(sql_cp1.view_of(), fang.core.Limits {})?.sets[0].rows[0].values[0]
+        == fang.core.Value.Str("café")
+
+    // Non-1252 collations MUST reject bytes >= 0x80 with UnsupportedTextEncoding,
+    // while allowing pure ASCII (< 0x80).
+    let non_1252: Vec<Vec<u8>> = [
+        rt_collation_raw(0x0000_0419u32, 0u8),  // Cyrillic_General_CI_AS (CP1251)
+        rt_collation_raw(0x0000_0411u32, 0u8),  // Japanese_CI_AS (CP932)
+        rt_collation_raw(0x0000_0415u32, 0u8),  // Polish_CI_AS (CP1250)
+        rt_collation_raw(0x0000_0408u32, 0u8),  // Greek_CI_AS (CP1253)
+        rt_collation_raw(0x0000_0409u32, 32u8), // SQL_Latin1_General_CP437_CI_AS
+        rt_collation_raw(0x0000_0409u32, 42u8), // SQL_Latin1_General_CP850_CI_AS
+        rt_collation_raw(0x0000_0409u32, 55u8), // SQL_AltDiction_CP850_CI_AI
+        rt_collation_raw(0x0000_0000u32, 0u8),  // unknown LCID 0
+    ]
+    for coll in non_1252 {
+        let bad_stream = rt_concat([
+            rt_metadata([rt_col("v", 0xA7u8, rt_ushort_extra(16u16, coll), 0u16)]),
+            rt_row([rt_ushort_value(rt_b([0xCFu8, 0xF0]))]),
+            done.clone(),
+        ])
+        let err = rt_expect_error(bad_stream.view_of(), fang.core.Limits {})
+        assert err.kind == ResultErrorKind.UnsupportedTextEncoding { code: 0xA7u8 }
+
+        let ascii_stream = rt_concat([
+            rt_metadata([rt_col("v", 0xA7u8, rt_ushort_extra(16u16, coll), 0u16)]),
+            rt_row([rt_ushort_value(rt_b([0x6Fu8, 0x6B]))]),
+            done.clone(),
+        ])
+        assert result_decode(ascii_stream.view_of(), fang.core.Limits {})?.sets[0].rows[0].values[0]
+            == fang.core.Value.Str("ok")
+    }
+}
+
+test "result decodes SQL Server 17-byte decimal metadata directly with compact values" {
+    let meta = rt_metadata([rt_col("d", 0x6Au8, [17u8, 18u8, 4u8], 1u16)])
+    let row = rt_row([
+        rt_concat([rt_b([5u8, 1u8]), rt_b([0x15u8, 0xCD, 0x5B, 0x07])]),
+    ])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+    let stream = rt_concat([meta, row, done.clone()])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    assert batch.sets[0].columns[0].kind == .Decimal
+    assert batch.sets[0].rows[0].values[0] == fang.core.Value.Decimal("12345.6789")
+}
+
+test "result tracks ENVCHANGE transaction types 11, 12, 17 and 18" {
+    let desc: u64 = 0x0102_0304_0506_0708u64
+    let meta = rt_metadata([rt_col("n", 0x38u8, [], 1u16)])
+    let row = rt_row([rt_i32_bytes(1i64)])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+    let begin = rt_concat([
+        meta.clone(),
+        row.clone(),
+        rt_env_txn(ENV_ENLIST_DTC, desc, true),
+        done.clone(),
+    ])
+    assert result_decode(begin.view_of(), fang.core.Limits {})?.transaction_descriptor == desc
+    let commit = rt_concat([
+        meta.clone(),
+        row.clone(),
+        rt_env_txn(ENV_DEFECT_TRANSACTION, desc, false),
+        done.clone(),
+    ])
+    assert result_decode(commit.view_of(), fang.core.Limits {})?.transaction_descriptor == 0u64
+    let ended = rt_concat([
+        meta.clone(),
+        row.clone(),
+        rt_env_txn(ENV_TRANSACTION_ENDED, desc, true),
+        done.clone(),
+    ])
+    assert result_decode(ended.view_of(), fang.core.Limits {})?.transaction_descriptor == desc
+    let reset = rt_concat([
+        meta,
+        row,
+        rt_env_txn(ENV_BEGIN_TRANSACTION, desc, true),
+        rt_env_reset(),
         done,
     ])
-    assert rt_expect_error(ascii_only.view_of(), fang.core.Limits {}).kind is .UnsupportedTextEncoding { .. }
+    assert result_decode(reset.view_of(), fang.core.Limits {})?.transaction_descriptor == 0u64
+}
+
+test "result caps empty result sets and NBCROW null cell amplification" {
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 0u64)
+    let done_more = rt_done_token(RESULT_TOKEN_DONE, 0x0011u16, 0u16, 0u64)
+    let set = rt_metadata([rt_col("a", 0x38u8, [], 1u16)])
+    let two_sets = rt_concat([set.clone(), done_more, set.clone(), done.clone()])
+    let sets_err = rt_expect_error(two_sets.view_of(), fang.core.Limits { max_result_sets: 1u64 })
+    assert sets_err.kind is .TooManyResultSets { .. }
+
+    let nbc_meta = rt_metadata([
+        rt_col("a", 0x26u8, [4u8], 1u16),
+        rt_col("b", 0x26u8, [4u8], 1u16),
+        rt_col("c", 0x26u8, [4u8], 1u16),
+        rt_col("d", 0x26u8, [4u8], 1u16),
+    ])
+    let nbc = rt_nbcrow([0x0Fu8], [])
+    let amp_done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+    let amp = rt_concat([nbc_meta, nbc, amp_done])
+    let amp_err = rt_expect_error(amp.view_of(), fang.core.Limits { max_result_cells: 3u64 })
+    assert amp_err.kind is .TooManyCells { .. }
 }

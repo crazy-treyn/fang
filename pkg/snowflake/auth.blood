@@ -1,0 +1,192 @@
+/// Snowflake key-pair JWT construction and HTTP authentication headers.
+namespace fang.snowflake
+
+/// Validate a Snowflake account identifier strictly.
+///
+/// Only ASCII letters, digits, `-`, `_` and single `.` separators are allowed;
+/// dots may not lead, trail or repeat. This prevents values such as
+/// `evil.example/` from ever reaching a hostname or URL.
+priv fn auth_validate_account(account: str) fails { fang.core.Error } {
+    if account.is_empty() {
+        fail fang.core.Error.new(.InvalidConfig, "account must not be empty")
+    }
+    if account.len() > 256u64 {
+        fail fang.core.Error.new(.InvalidConfig, "account exceeds 256 bytes")
+    }
+    if account.starts_with(".") || account.ends_with(".") {
+        fail fang.core.Error.new(.InvalidConfig, "account must not start or end with a dot")
+    }
+    let prev_dot = false
+    for b in std.bytes.of_str(account) {
+        let allowed = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !allowed {
+            fail fang.core.Error.new(.InvalidConfig, "account contains an invalid character")
+        }
+        if b == '.' {
+            if prev_dot {
+                fail fang.core.Error.new(.InvalidConfig, "account must not contain consecutive dots")
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+}
+
+/// Normalize a Snowflake account identifier for key-pair JWT `iss`/`sub`.
+///
+/// Legacy account locators with region/cloud (`xy12345.us-east-1.aws`) use
+/// the locator prefix uppercased (`XY12345`). Organization-account identifiers
+/// without dots (`myorg-myacct`) are uppercased unchanged (`MYORG-MYACCT`).
+priv fn auth_normalize_account(account: str) -> str {
+    let cut = account.len()
+    let i: u64 = 0
+    while i < account.len() {
+        if account.byte(i) == '.' {
+            cut = i
+            break
+        }
+        i += 1u64
+    }
+    std.text.ascii_upper_str(account[0..cut].clone())
+}
+
+priv fn auth_normalize_user(user: str) -> str {
+    std.text.ascii_upper_str(user.trim())
+}
+
+/// Build a Snowflake RS256 key-pair JWT at a caller-supplied `iat`.
+priv fn auth_jwt_at(
+    account: str,
+    user: str,
+    private_key_pem: str,
+    iat: i64,
+) -> str needs { fang.tls.FangTls } fails { fang.tls.Error } {
+    let acct = auth_normalize_account(account)
+    let usr = auth_normalize_user(user)
+    if acct.is_empty() || usr.is_empty() {
+        fail fang.tls.Error { kind: .Invalid, message: "key-pair JWT requires account and user" }
+    }
+    let key_bytes = std.bytes.of_str(private_key_pem)
+    let fingerprint = fang.tls.rsa_public_key_sha256(key_bytes.view_of())?
+    let fp_b64 = std.enc.base64_str(fingerprint.view_of(), std.enc.Base64.Standard)
+    let issuer = "${acct}.${usr}.SHA256:${fp_b64}"
+    let subject = "${acct}.${usr}"
+
+    let hb = std.bytes.Bytes.with_capacity(64u64)
+    hb.push_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}")
+    let header = std.enc.base64_str(std.bytes.of_str(hb.into_str() ?? ""), std.enc.Base64.UrlNoPad)
+
+    let pb = std.bytes.Bytes.with_capacity(256u64)
+    pb.push_str("{\"iss\":")
+    pb.push_str(sf_json_quote(issuer))
+    pb.push_str(",\"sub\":")
+    pb.push_str(sf_json_quote(subject))
+    pb.push_str(",\"iat\":")
+    pb.push_i64(iat)
+    pb.push_str(",\"exp\":")
+    pb.push_i64(iat + 300i64)
+    pb.push_byte('}')
+    let payload = std.enc.base64_str(std.bytes.of_str(pb.into_str() ?? ""), std.enc.Base64.UrlNoPad)
+
+    let signing_input = "${header}.${payload}"
+    let signing_bytes = std.bytes.of_str(signing_input)
+    let signature = fang.tls.rs256_sign(key_bytes.view_of(), signing_bytes.view_of())?
+    let signature_b64 = std.enc.base64_str(signature.view_of(), std.enc.Base64.UrlNoPad)
+    "${signing_input}.${signature_b64}"
+}
+
+/// Build a Snowflake RS256 Key-Pair JWT using the current UTC wall clock.
+///
+/// Claims: `iss = "<UPPER_ACCOUNT>.<UPPER_USER>.SHA256:<base64(spki_sha256)>"`,
+/// `sub = "<UPPER_ACCOUNT>.<UPPER_USER>"`, `iat`, and `exp = iat + 300`.
+/// Legacy account locators with region/cloud drop everything from the first
+/// dot onward (`xy12345.us-east-1` becomes `XY12345`); organization-account
+/// identifiers (`myorg-myacct`) are uppercased unchanged; users are uppercased.
+pub fn key_pair_jwt(
+    account: str,
+    user: str,
+    private_key_pem: str,
+) -> str needs { fang.tls.FangTls, std.sys.Clock } fails { fang.core.Error } {
+    auth_validate_account(account)?
+    if user.trim().is_empty() {
+        fail fang.core.Error.new(.InvalidConfig, "key-pair JWT requires user")
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let iat = now_ns / 1_000_000_000i64
+    try {
+        auth_jwt_at(account, user, private_key_pem, iat)?
+    } catch {
+        e => {
+            let scrubbed = fang.tls.Error {
+                kind: e.kind,
+                message: sf_scrub_secret(e.message, private_key_pem),
+            }
+            fail sf_map_tls_error(scrubbed)
+        },
+    }
+}
+
+/// Validate that a private key parses as RSA before issuing requests.
+priv fn auth_validate_keypair(
+    private_key_pem: str,
+) -> () needs { fang.tls.FangTls } fails { fang.core.Error } {
+    if private_key_pem.trim().is_empty() {
+        fail fang.core.Error.new(.InvalidConfig, "key-pair JWT private key PEM is empty")
+    }
+    let key_bytes = std.bytes.of_str(private_key_pem)
+    try {
+        let _ = fang.tls.rsa_public_key_sha256(key_bytes.view_of())?
+    } catch {
+        e => {
+            let scrubbed = fang.tls.Error {
+                kind: e.kind,
+                message: sf_scrub_secret(e.message, private_key_pem),
+            }
+            fail sf_map_tls_error(scrubbed)
+        },
+    }
+}
+
+/// Authentication headers for SQL API v2 requests.
+priv fn auth_sql_headers(
+    auth: Auth,
+) -> Vec<fang.tls.HttpHeader> needs { fang.tls.FangTls, std.sys.Clock } fails { fang.core.Error } {
+    let headers: Vec<fang.tls.HttpHeader> = []
+    match auth {
+        .KeyPairJwt { account, user, private_key_pem } => {
+            let jwt = key_pair_jwt(account, user, private_key_pem)?
+            headers.push(fang.tls.HttpHeader { name: "Authorization", value: "Bearer $jwt" })
+            headers.push(fang.tls.HttpHeader {
+                name: "X-Snowflake-Authorization-Token-Type",
+                value: "KEYPAIR_JWT",
+            })
+        }
+        .ProgrammaticAccessToken { token } => {
+            headers.push(fang.tls.HttpHeader { name: "Authorization", value: "Bearer $token" })
+            headers.push(fang.tls.HttpHeader {
+                name: "X-Snowflake-Authorization-Token-Type",
+                value: "PROGRAMMATIC_ACCESS_TOKEN",
+            })
+        }
+        .OAuthToken { token } => {
+            headers.push(fang.tls.HttpHeader { name: "Authorization", value: "Bearer $token" })
+            headers.push(fang.tls.HttpHeader {
+                name: "X-Snowflake-Authorization-Token-Type",
+                value: "OAUTH",
+            })
+        }
+        .Password { password, .. } => {
+            headers.push(fang.tls.HttpHeader { name: "Authorization", value: "Bearer $password" })
+        }
+        .Emulator { token, .. } => {
+            headers.push(fang.tls.HttpHeader { name: "Authorization", value: "Bearer $token" })
+            headers.push(fang.tls.HttpHeader {
+                name: "X-Snowflake-Authorization-Token-Type",
+                value: "PROGRAMMATIC_ACCESS_TOKEN",
+            })
+        }
+    }
+    headers
+}

@@ -1,0 +1,580 @@
+namespace fang.mssql
+
+priv struct MockTdsServer {
+    child: std.sys.IoChild
+}
+
+priv fn mock_script() -> str needs { std.sys.Fs } {
+    let local = std.sys.Fs.exists("test_mock_tds.py") ?? false
+    if local { return "test_mock_tds.py" }
+    "pkg/mssql/test_mock_tds.py"
+}
+
+priv fn mock_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("testdata/$name") catch {
+        std.sys.IoError { .. } => std.sys.Fs.read("pkg/mssql/testdata/$name")?,
+    }
+}
+
+priv fn mock_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = mock_fixture(name)?
+    std.text.from_utf8(bytes)?
+}
+
+priv fn start_mock(
+    mode: u8,
+    redirect_port: u16,
+    alpn: str,
+) -> (MockTdsServer, u16) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, mock_script())
+    std.sys.arg(mut cmd, "${mode}")
+    std.sys.arg(mut cmd, "${redirect_port}")
+    std.sys.arg(mut cmd, alpn)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let n = std.sys.IoChild.read_stdout_within(mut child, mut out, 5_000_000_000u64) catch {
+        e => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+    }
+    let buf = out.view_of()
+    let port: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = buf[i]
+        if b >= '0' && b <= '9' {
+            port = port * 10u64 + (b - '0').to_u64()
+        } else if b == '\n' || b == '\r' {
+            break
+        }
+        i += 1u64
+    }
+    assert port > 0u64 && port <= 65_535u64
+    (MockTdsServer { child }, port.to_u16())
+}
+
+priv fn wait_mock(move server: MockTdsServer) -> i64 needs { std.sys.Process } {
+    let MockTdsServer { child } = move server
+    let exit = std.sys.IoChild.close_exit(move child) catch {
+        std.sys.IoError { .. } => return -1i64,
+    }
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0i64 - number.to_i64(),
+        .Unknown => -2i64,
+    }
+}
+
+priv fn check_error(config: Config) -> fang.core.Error {
+    try {
+        config.check()?
+        fang.core.Error.new(.InvalidConfig, "unexpected config success")
+    } catch {
+        e => e,
+    }
+}
+
+test "quote_ident brackets names and doubles closing brackets" {
+    assert quote_ident("dbo") == "[dbo]"
+    assert quote_ident("a]b") == "[a]]b]"
+    assert quote_ident("my table") == "[my table]"
+}
+
+test "routing host strips instance suffix and rejects empty or invalid hosts" {
+    assert routing_host("node1.pbidedicated.windows.net\\INSTANCE")? == "node1.pbidedicated.windows.net"
+    assert routing_host("localhost")? == "localhost"
+    let cases = [
+        "\\INSTANCE",
+        "node1\\",
+        "node1\\INSTANCE\\EXTRA",
+        "bad host",
+        "node1/host",
+        "node1:1433",
+        "",
+    ]
+    for text in cases {
+        let problem: fang.core.Error = try {
+            let _ = routing_host(text)?
+            fang.core.Error.new(.Routing, "unexpected routing host success")
+        } catch {
+            e => e,
+        }
+        assert problem.kind == .Routing
+    }
+}
+
+test "Config.check rejects invalid bounds, hosts, ports and unsafe Entra combinations" {
+    let good_sql = Config {
+        host: "localhost",
+        database: "master",
+        auth: Auth.Sql { user: "sa", password: "password=secret" },
+    }
+    good_sql.check()?
+
+    let bad_host = check_error(Config {
+        host: "",
+        auth: Auth.Sql { user: "sa", password: "p" },
+    })
+    assert bad_host.kind == .InvalidConfig
+
+    let bad_port = check_error(Config {
+        host: "localhost",
+        port: 0u16,
+        auth: Auth.Sql { user: "sa", password: "p" },
+    })
+    assert bad_port.kind == .InvalidConfig
+
+    let bad_limits = check_error(Config {
+        host: "localhost",
+        auth: Auth.Sql { user: "sa", password: "p" },
+        limits: fang.core.Limits { max_rows: 0u64 },
+    })
+    assert bad_limits.kind == .InvalidConfig
+
+    let bad_user = check_error(Config {
+        host: "localhost",
+        auth: Auth.Sql { user: "", password: "p" },
+    })
+    assert bad_user.kind == .InvalidConfig
+
+    let entra_needs_strict = check_error(Config {
+        host: "localhost",
+        database: "db",
+        auth: Auth.EntraToken { token: "token-value-123" },
+        encryption: .MandatoryTds74,
+    })
+    assert entra_needs_strict.kind == .InvalidConfig
+    assert !entra_needs_strict.message.contains("token-value-123")
+
+    let empty_token = check_error(Config {
+        host: "localhost",
+        database: "db",
+        auth: Auth.EntraToken { token: "" },
+        encryption: .StrictTds8,
+    })
+    assert empty_token.kind == .InvalidConfig
+
+    let ascii_token = check_error(Config {
+        host: "localhost",
+        database: "db",
+        auth: Auth.EntraToken { token: "bad token" },
+        encryption: .StrictTds8,
+    })
+    assert ascii_token.kind == .InvalidConfig
+
+    let control_token = check_error(Config {
+        host: "localhost",
+        database: "db",
+        auth: Auth.EntraToken { token: "abc\nxyz" },
+        encryption: .StrictTds8,
+    })
+    assert control_token.kind == .InvalidConfig
+
+    let good_entra = Config {
+        host: "localhost",
+        database: "db",
+        auth: Auth.EntraToken { token: "eyJhbGciOiJSUzI1NiJ9.synthetic" },
+        encryption: .StrictTds8,
+    }
+    good_entra.check()?
+}
+
+test "result normalization pads compact SQL Server decimals and strips RETURNSTATUS" {
+    let raw = std.bytes.Bytes.new()
+    // COLMETADATA: one nullable DECIMAL(18,4) column named "d" with the
+    // SQL Server MaxLen=17 wire value.
+    raw.push_byte(0x81u8)
+    raw.push_u16_le(1u16)
+    raw.push_u32_le(0u32)
+    raw.push_u16_le(0x0021u16)
+    raw.push_byte(0x6Au8)
+    raw.push_byte(17u8)
+    raw.push_byte(18u8)
+    raw.push_byte(4u8)
+    raw.push_byte(1u8)
+    raw.push_byte(0x64u8)
+    raw.push_byte(0u8)
+    // ROW: compact 5-byte value (sign + 4 little-endian magnitude bytes).
+    raw.push_byte(0xD1u8)
+    raw.push_byte(5u8)
+    raw.push_byte(1u8)
+    raw.push_byte(0x15u8)
+    raw.push_byte(0xCDu8)
+    raw.push_byte(0x5Bu8)
+    raw.push_byte(0x07u8)
+    // DONE with one row.
+    raw.push_byte(0xFDu8)
+    raw.push_u16_le(0x0010u16)
+    raw.push_u16_le(0u16)
+    raw.push_u64_le(1u64)
+    let raw_vec = std.bytes.Bytes.into_vec(raw)
+    let normalized = normalize_result_payload(raw_vec.view_of())
+    let batch = fang.tds.result_decode(normalized.view_of(), fang.core.Limits {})?
+    assert batch.sets.len() == 1u64
+    assert batch.sets[0].columns[0].kind == .Decimal
+    assert batch.sets[0].rows[0].values[0] == fang.core.Value.Decimal("12345.6789")
+
+    let with_status = std.bytes.Bytes.new()
+    with_status.push_byte(0x79u8)
+    with_status.push_u32_le(0u32)
+    with_status.push_byte(0xFDu8)
+    with_status.push_u16_le(0u16)
+    with_status.push_u16_le(0u16)
+    with_status.push_u64_le(0u64)
+    let status_vec = std.bytes.Bytes.into_vec(with_status)
+    let status_normalized = normalize_result_payload(status_vec.view_of())
+    let empty = fang.tds.result_decode(status_normalized.view_of(), fang.core.Limits {})?
+    assert empty.sets.len() == 0u64
+    assert empty.done.len() == 1u64
+}
+
+test "TDS 7.4 OptionalTds74 refuses ENCRYPT_OFF and never sends cleartext LOGIN7" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let (server, port) = start_mock(0u8, 0u16, "")?
+        defer { assert wait_mock(move server) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port,
+            database: "master",
+            auth: Auth.Sql { user: "sa", password: "never-clear-password" },
+            encryption: .OptionalTds74,
+            follow_routing: false,
+        }
+        let problem: fang.core.Error = try {
+            let s = open(config)?
+            close(move s)
+            fang.core.Error.new(.Query, "unexpected cleartext success")
+        } catch {
+            e => e,
+        }
+        assert problem.kind == .Tls
+        assert !problem.message.contains("never-clear-password")
+    }
+}
+
+test "TDS 7.4 OptionalTds74 full-session TLS loopback queries, tracks transactions and returns errors" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (server, port) = start_mock(9u8, 0u16, "")?
+        defer { assert wait_mock(move server) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port,
+            database: "master",
+            auth: Auth.Sql { user: "sa", password: "s3cret-password" },
+            encryption: .OptionalTds74,
+            ca_pem,
+            follow_routing: false,
+        }
+        let session = open(config)?
+        {
+            defer close(move session)
+            let batch = query(mut session, "SELECT 1 AS v")?
+            assert batch.sets.len() == 1u64
+            assert batch.sets[0].columns.len() == 1u64
+            assert batch.sets[0].columns[0].name == "v"
+            assert batch.sets[0].rows.len() == 1u64
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+
+            assert exec(mut session, "INSERT INTO mock VALUES (1)")? == 3u64
+            begin(mut session)?
+            assert in_transaction(session)
+            assert exec(mut session, "INSERT INTO mock VALUES (2)")? == 3u64
+            commit(mut session)?
+            assert !in_transaction(session)
+            begin(mut session)?
+            assert exec(mut session, "DELETE FROM mock")? == 3u64
+            rollback(mut session)?
+            let _ = exec(mut session, "SELECT 1")?
+
+            let problem: fang.core.Error = try {
+                let _ = exec(mut session, "SELECT * FROM bad_table")?
+                fang.core.Error.new(.Query, "unexpected success")
+            } catch {
+                e => e,
+            }
+            assert problem.kind == .Query
+            assert problem.code == 208i32
+            assert problem.message.contains("208")
+            assert problem.message.contains("mock_bad")
+            assert !problem.message.contains("s3cret-password")
+
+            use_database(mut session, "db]name")?
+        }
+    }
+}
+
+test "TDS 7.4 mandatory verified TLS upgrade loopback authenticates and queries" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (server, port) = start_mock(1u8, 0u16, "")?
+        defer { assert wait_mock(move server) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port,
+            database: "master",
+            auth: Auth.Sql { user: "sa", password: "s3cret-password" },
+            encryption: .MandatoryTds74,
+            ca_pem,
+            follow_routing: false,
+        }
+        let session = open(config)?
+        {
+            defer close(move session)
+            let batch = query(mut session, "SELECT 42 AS v")?
+            assert batch.sets.len() == 1u64
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+    }
+}
+
+test "TDS 8.0 strict SQL authentication loopback queries over ALPN tds/8.0" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (server, port) = start_mock(5u8, 0u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move server) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port,
+            database: "master",
+            auth: Auth.Sql { user: "sa", password: "s3cret-password" },
+            encryption: .StrictTds8,
+            ca_pem,
+            follow_routing: false,
+        }
+        let session = open(config)?
+        {
+            defer close(move session)
+            let batch = query(mut session, "SELECT 42 AS v")?
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+    }
+}
+
+test "TDS session poisons after over-limit response and refuses follow-up query" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (server, port) = start_mock(5u8, 0u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move server) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port,
+            database: "master",
+            auth: Auth.Sql { user: "sa", password: "s3cret-password" },
+            encryption: .StrictTds8,
+            ca_pem,
+            follow_routing: false,
+            limits: fang.core.Limits { max_response_bytes: 512u64 },
+        }
+        let session = open(config)?
+        {
+            defer close(move session)
+            let first: fang.core.Error = try {
+                let _ = query(mut session, "SELECT overlimit")?
+                fang.core.Error.new(.Query, "unexpected over-limit success")
+            } catch {
+                e => e,
+            }
+            assert first.kind == .LimitExceeded || first.kind == .Protocol
+            let follow: fang.core.Error = try {
+                let _ = query(mut session, "SELECT 1")?
+                fang.core.Error.new(.Query, "unexpected follow-up success")
+            } catch {
+                e => e,
+            }
+            assert follow.kind == .Protocol
+        }
+    }
+}
+
+test "TDS session poisons after result decode failure mid-stream" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (server, port) = start_mock(5u8, 0u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move server) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port,
+            database: "master",
+            auth: Auth.Sql { user: "sa", password: "s3cret-password" },
+            encryption: .StrictTds8,
+            ca_pem,
+            follow_routing: false,
+        }
+        let session = open(config)?
+        {
+            defer close(move session)
+            let first: fang.core.Error = try {
+                let _ = query(mut session, "SELECT badstream")?
+                fang.core.Error.new(.Query, "unexpected bad-stream success")
+            } catch {
+                e => e,
+            }
+            assert first.kind == .Protocol
+            let follow: fang.core.Error = try {
+                let _ = query(mut session, "SELECT 1")?
+                fang.core.Error.new(.Query, "unexpected follow-up success")
+            } catch {
+                e => e,
+            }
+            assert follow.kind == .Protocol
+        }
+    }
+}
+
+test "TDS 8.0 strict Entra authentication follows routing redirect and re-authenticates" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (target, target_port) = start_mock(2u8, 0u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move target) == 0i64 }
+        let (router, router_port) = start_mock(3u8, target_port, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move router) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port: router_port,
+            database: "warehouse",
+            auth: Auth.EntraToken { token: "synthetic-token-abc123" },
+            encryption: .StrictTds8,
+            ca_pem,
+            follow_routing: true,
+            max_redirects: 4u32,
+        }
+        let session = open(config)?
+        {
+            defer close(move session)
+            let batch = query(mut session, "SELECT 42 AS v")?
+            assert batch.sets.len() == 1u64
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+    }
+}
+
+test "TDS routing strips host instance suffix before TLS and SAN checks" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (target, target_port) = start_mock(2u8, 0u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move target) == 0i64 }
+        let (router, router_port) = start_mock(7u8, target_port, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move router) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port: router_port,
+            database: "warehouse",
+            auth: Auth.EntraToken { token: "synthetic-token-abc123" },
+            encryption: .StrictTds8,
+            ca_pem,
+            follow_routing: true,
+            max_redirects: 4u32,
+        }
+        let session = open(config)?
+        {
+            defer close(move session)
+            let batch = query(mut session, "SELECT 42")?
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+    }
+}
+
+test "TDS routing rejects empty host before instance suffix" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+        let (router, router_port) = start_mock(8u8, 1u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move router) == 0i64 }
+        let problem: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: router_port,
+                database: "warehouse",
+                auth: Auth.EntraToken { token: "synthetic-token-abc123" },
+                encryption: .StrictTds8,
+                ca_pem,
+                follow_routing: true,
+            })?
+            close(move s)
+            fang.core.Error.new(.Routing, "unexpected routing success")
+        } catch {
+            e => e,
+        }
+        assert problem.kind == .Routing
+    }
+}
+
+test "routing refusal and redirect limit fail closed; login errors scrub tokens" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+
+        let (refused_server, refused_port) = start_mock(3u8, 1u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move refused_server) == 0i64 }
+        let refused: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: refused_port,
+                database: "warehouse",
+                auth: Auth.EntraToken { token: "synthetic-token-abc123" },
+                encryption: .StrictTds8,
+                ca_pem: ca_pem.clone(),
+                follow_routing: false,
+            })?
+            close(move s)
+            fang.core.Error.new(.Routing, "unexpected routing success")
+        } catch {
+            e => e,
+        }
+        assert refused.kind == .Routing
+
+        let (limited_server, limited_port) = start_mock(3u8, 1u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move limited_server) == 0i64 }
+        let limited: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: limited_port,
+                database: "warehouse",
+                auth: Auth.EntraToken { token: "synthetic-token-abc123" },
+                encryption: .StrictTds8,
+                ca_pem: ca_pem.clone(),
+                follow_routing: true,
+                max_redirects: 0u32,
+            })?
+            close(move s)
+            fang.core.Error.new(.Routing, "unexpected redirect success")
+        } catch {
+            e => e,
+        }
+        assert limited.kind == .Routing
+
+        let (deny_server, deny_port) = start_mock(6u8, 0u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move deny_server) == 0i64 }
+        let secret = "SyntheticSecretTokenXYZ"
+        let denied: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: deny_port,
+                database: "warehouse",
+                auth: Auth.EntraToken { token: secret.clone() },
+                encryption: .StrictTds8,
+                ca_pem: ca_pem.clone(),
+                follow_routing: false,
+            })?
+            close(move s)
+            fang.core.Error.new(.Auth, "unexpected login success")
+        } catch {
+            e => e,
+        }
+        assert denied.kind == .Auth
+        assert denied.code == 18456i32
+        assert !denied.message.contains(secret)
+        assert denied.message.contains(fang.core.REDACTED)
+    }
+}

@@ -1,0 +1,722 @@
+namespace fang.bigquery
+
+priv struct BqTestEnv {
+    port: u16
+    client_raws: Vec<i32>
+    server_raws: Vec<i32>
+}
+
+priv struct BqTestNetState {
+    port: u16
+    fds: Vec<i32>
+}
+
+priv fn bq_test_net_state(port: u16, fds: Vec<i32>) -> std.sync.Mutex<BqTestNetState> {
+    std.sync.Mutex.new(BqTestNetState { port, fds: fds.clone() })
+}
+
+/// Loopback test network layer that returns pre-connected client sockets from
+/// a queue, so HTTP exchanges run over real loopback TCP without threads.
+priv layer BqTestNet(move port: u16, move fds: Vec<i32>): std.sys.Net needs { std.sys.Net } {
+    let state: std.sync.Mutex<BqTestNetState> = bq_test_net_state(port, fds)
+
+    fn connect(
+        addr: std.sys.SocketAddr,
+        timeout: std.Option<std.os.Timespec>,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        if addr.port() == port {
+            let raw = state.with { mut s =>
+                s.fds.pop() ?? -1i32
+            }
+            if raw < 0i32 {
+                fail std.sys.IoError {
+                    kind: .Other { code: 0i32 },
+                    path: "test loopback connection queue is empty",
+                }
+            }
+            return std.os.from_raw(raw)
+        }
+        std.sys.Net.connect(addr, timeout)?
+    }
+    ..
+}
+
+priv fn bq_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("testdata/$name") catch {
+        std.sys.IoError { .. } => std.sys.Fs.read("pkg/bigquery/testdata/$name")?,
+    }
+}
+
+priv fn bq_http_response(status: u16, reason: str, body: str) -> str {
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn bq_make_pair(listener: std.os.Fd, port: u16) -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let accepted = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move client)
+            fail e
+        },
+    }
+    (client, accepted)
+}
+
+priv fn bq_test_env(responses: Vec<str>) -> BqTestEnv needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let client_raws: Vec<i32> = []
+    let server_raws: Vec<i32> = []
+    let n = responses.len()
+    let i: u64 = 0
+    while i < n {
+        let resp = responses[n - 1u64 - i].clone()
+        let pair = try {
+            bq_make_pair(listener, port)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        let (client, server) = pair
+        let bytes = std.bytes.of_str(resp)
+        try {
+            std.sys.Net.send(server, bytes.view_of())?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move server)
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        client_raws.push(std.os.into_raw(move client))
+        server_raws.push(std.os.into_raw(move server))
+        i += 1u64
+    }
+    std.sys.Net.close_quiet(move listener)
+    BqTestEnv { port, client_raws, server_raws }
+}
+
+priv fn bq_test_env_close(env: BqTestEnv) needs { std.sys.Net } {
+    for raw in env.server_raws {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Read every request from the server side and close the server sockets.
+priv fn bq_capture_requests(env: BqTestEnv) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    let n = env.server_raws.len()
+    let i: u64 = 0
+    while i < n {
+        let raw = env.server_raws[n - 1u64 - i]
+        let fd = std.os.from_raw(raw)
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            let got = try {
+                std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0u64 {
+                break
+            }
+        }
+        let text = std.text.from_utf8_slice(buf.view_of()) ?? ""
+        if !text.is_empty() {
+            out.push(text)
+        }
+        std.sys.Net.close_quiet(move fd)
+        i += 1u64
+    }
+    out
+}
+
+priv fn bq_query_error(mut c: Client, sql: str) -> fang.core.Error
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    try {
+        let _ = c.query(sql)?
+        fang.core.Error.new(.Protocol, "expected query to fail")
+    } catch {
+        e => e,
+    }
+}
+
+priv fn bq_config_error(config: Config) -> fang.core.Error {
+    try {
+        let _ = Client.new(config)?
+        fang.core.Error.new(.Protocol, "expected Client.new to reject config")
+    } catch {
+        e => e,
+    }
+}
+
+priv fn bq_loopback_client(port: u16, auth: Auth) -> Client fails { fang.core.Error } {
+    Client.new(Config {
+        project_id: "test-project",
+        auth: auth_clone(auth),
+        endpoint: "http://localhost:$port",
+        allow_insecure_loopback_http: true,
+    })?
+}
+
+priv fn bq_b64url(text: str) -> Vec<u8> fails { fang.core.Error } {
+    match base64url_decode(text) {
+        .Some(v) => v,
+        .None => fail fang.core.Error.new(.Protocol, "invalid base64url test segment"),
+    }
+}
+
+test "RS256 service-account JWT has a valid structure and verifies with the public key" {
+    provide { fang.tls.FangTls, std.sys.SystemFs } {
+        let private_pem = bq_fixture("test_rsa_private.pem")?
+        let public_pem = bq_fixture("test_rsa_public.pem")?
+        let private_text = std.text.from_utf8_slice(private_pem.view_of()) ?? ""
+        let params = JwtParams {
+            client_email: "svc@example.iam.gserviceaccount.com",
+            private_key_pem: private_text,
+            scope: DEFAULT_SCOPE,
+            token_uri: "http://localhost:9050/token",
+        }
+        let jwt = service_account_assertion(params, 1_700_000_000u64)?
+        let parts = jwt.split(".")
+        assert parts.len() == 3u64
+        let header_bytes = bq_b64url(parts[0])?
+        let claims_bytes = bq_b64url(parts[1])?
+        let signature_bytes = bq_b64url(parts[2])?
+        let header_text = std.text.from_utf8_slice(header_bytes.view_of()) ?? ""
+        let claims_text = std.text.from_utf8_slice(claims_bytes.view_of()) ?? ""
+        assert header_text == "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"
+        let claims = std.json.Value.parse(claims_text) ?? fail fang.core.Error.new(.Protocol, "bad claims json")
+        assert value_str(claims, "iss") == "svc@example.iam.gserviceaccount.com"
+        assert value_str(claims, "scope") == DEFAULT_SCOPE
+        assert value_str(claims, "aud") == "http://localhost:9050/token"
+        assert value_u64_or(claims, "iat", 0u64) == 1_700_000_000u64
+        assert value_u64_or(claims, "exp", 0u64) == 1_700_003_600u64
+        let signing_input = "${parts[0]}.${parts[1]}"
+        let signing_bytes = std.bytes.of_str(signing_input)
+        assert fang.tls.rs256_verify(public_pem.view_of(), signing_bytes.view_of(), signature_bytes.view_of())?
+        let tampered = std.bytes.of_str("${signing_input}x")
+        assert !fang.tls.rs256_verify(public_pem.view_of(), tampered.view_of(), signature_bytes.view_of())?
+    }
+}
+
+test "EmulatorAnonymous is rejected for non-loopback and non-opted-in endpoints" {
+    let err1 = bq_config_error(Config {
+        project_id: "p",
+        auth: .EmulatorAnonymous,
+        endpoint: "https://bigquery.googleapis.com",
+    })
+    assert err1.kind == .InvalidConfig
+
+    let err2 = bq_config_error(Config {
+        project_id: "p",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://127.0.0.1:9050",
+    })
+    assert err2.kind == .InvalidConfig
+
+    let err3 = bq_config_error(Config {
+        project_id: "p",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://example.com:9050",
+        allow_insecure_loopback_http: true,
+    })
+    assert err3.kind == .InvalidConfig
+
+    let err4 = bq_config_error(Config {
+        project_id: "p",
+        auth: .EmulatorAnonymous,
+        endpoint: "https://localhost:9050",
+        allow_insecure_loopback_http: true,
+    })
+    assert err4.kind == .InvalidConfig
+
+    let err5 = bq_config_error(Config {
+        project_id: "",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://127.0.0.1:9050",
+        allow_insecure_loopback_http: true,
+    })
+    assert err5.kind == .InvalidConfig
+
+    let err6 = bq_config_error(Config {
+        project_id: "p",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://127.0.0.1:9050",
+        allow_insecure_loopback_http: true,
+        limits: fang.core.Limits { max_rows: 0u64 },
+    })
+    assert err6.kind == .InvalidConfig
+
+    let ok = Client.new(Config {
+        project_id: "p",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://127.0.0.1:9050/",
+        allow_insecure_loopback_http: true,
+    })?
+    assert ok.project_id == "p"
+    assert ok.endpoint == "http://127.0.0.1:9050"
+}
+
+test "query decodes classic rows across all types, NULLs and pageToken pagination" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let page1 = r#"{"kind":"bigquery#queryResponse","jobReference":{"projectId":"test-project","jobId":"job-123","location":"US"},"jobComplete":true,"cacheHit":true,"totalRows":"3","pageToken":"page-2","schema":{"fields":[{"name":"id","type":"INT64","mode":"REQUIRED"},{"name":"ratio","type":"FLOAT64","mode":"NULLABLE"},{"name":"flag","type":"BOOL"},{"name":"amount","type":"NUMERIC"},{"name":"name","type":"STRING"},{"name":"day","type":"DATE"},{"name":"ts","type":"TIMESTAMP"},{"name":"raw","type":"BYTES"},{"name":"missing","type":"STRING"}]},"rows":[{"f":[{"v":"42"},{"v":"1.5"},{"v":"true"},{"v":"12.340"},{"v":"alice"},{"v":"2024-01-02"},{"v":"2024-01-02T03:04:05Z"},{"v":"aGVsbG8="},{"v":null}]},{"f":[{"v":null},{"v":null},{"v":"false"},{"v":"0"},{"v":"bob"},{"v":"2024-02-03"},{"v":"2024-02-03 04:05:06"},{"v":""},{"v":"x"}]}]}"#
+        let page2 = r#"{"jobReference":{"jobId":"job-123","location":"US"},"jobComplete":true,"rows":[{"f":[{"v":"7"},{"v":"2.5"},{"v":"true"},{"v":"3.30"},{"v":"carol"},{"v":"2024-03-04"},{"v":"2024-03-04T05:06:07Z"},{"v":"AQI="},{"v":"z"}]}]}"#
+        let responses: Vec<str> = []
+        responses.push(bq_http_response(200u16, "OK", page1))
+        responses.push(bq_http_response(200u16, "OK", page2))
+        let env = bq_test_env(responses)?
+        let client = bq_loopback_client(env.port, .EmulatorAnonymous)?
+        let client_raws = env.client_raws.clone()
+        provide { BqTestNet(env.port, move client_raws) } {
+            let result = client.query("SELECT * FROM t")?
+            assert result.job_id == "job-123"
+            assert result.columns.len() == 9u64
+            assert result.columns[0].name == "id"
+            assert result.columns[0].type_name == "INT64"
+            assert !result.columns[0].nullable
+            assert result.columns[1].nullable
+            assert result.rows.len() == 3u64
+            assert result.total_rows == 3u64
+            assert result.cache_hit
+            assert result.num_dml_affected_rows is .None
+            assert result.rows[0][0] == fang.core.Value.I64(42i64)
+            assert result.rows[0][1] == fang.core.Value.F64(1.5)
+            assert result.rows[0][2] == fang.core.Value.Bool(true)
+            assert result.rows[0][3] == fang.core.Value.Decimal("12.340")
+            assert result.rows[0][4] == fang.core.Value.Str("alice")
+            assert result.rows[0][5] == fang.core.Value.Date("2024-01-02")
+            assert result.rows[0][6] == fang.core.Value.Timestamp("2024-01-02T03:04:05Z")
+            let hello_bytes = std.bytes.of_str("hello")
+            assert result.rows[0][7] == fang.core.Value.Bytes(hello_bytes)
+            assert result.rows[0][8] == fang.core.Value.Null
+            assert result.rows[1][0] == fang.core.Value.Null
+            assert result.rows[1][1] == fang.core.Value.Null
+            assert result.rows[1][2] == fang.core.Value.Bool(false)
+            assert result.rows[1][3] == fang.core.Value.Decimal("0")
+            assert result.rows[1][4] == fang.core.Value.Str("bob")
+            assert result.rows[1][5] == fang.core.Value.Date("2024-02-03")
+            assert result.rows[1][6] == fang.core.Value.Timestamp("2024-02-03 04:05:06")
+            let empty_bytes: Vec<u8> = []
+            assert result.rows[1][7] == fang.core.Value.Bytes(empty_bytes)
+            assert result.rows[1][8] == fang.core.Value.Str("x")
+            assert result.rows[2][0] == fang.core.Value.I64(7i64)
+            assert result.rows[2][1] == fang.core.Value.F64(2.5)
+            assert result.rows[2][2] == fang.core.Value.Bool(true)
+            assert result.rows[2][3] == fang.core.Value.Decimal("3.30")
+            assert result.rows[2][4] == fang.core.Value.Str("carol")
+            assert result.rows[2][5] == fang.core.Value.Date("2024-03-04")
+            assert result.rows[2][6] == fang.core.Value.Timestamp("2024-03-04T05:06:07Z")
+            let two_bytes = std.bytes.Bytes.with_capacity(2u64)
+            two_bytes.push_byte(1u8)
+            two_bytes.push_byte(2u8)
+            assert result.rows[2][7] == fang.core.Value.Bytes(two_bytes.into_vec())
+            assert result.rows[2][8] == fang.core.Value.Str("z")
+        }
+        bq_test_env_close(env)
+    }
+}
+
+test "HTTP 400, 401 and 429 map to redacted fang.core errors" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push(bq_http_response(
+            400u16,
+            "Bad Request",
+            "{\"error\":{\"code\":400,\"message\":\"bad request for super-secret-token-value\",\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"message\":\"syntax error\",\"reason\":\"invalidQuery\"}]}}",
+        ))
+        responses.push(bq_http_response(
+            401u16,
+            "Unauthorized",
+            "{\"error\":{\"code\":401,\"message\":\"invalid credentials\",\"status\":\"UNAUTHENTICATED\"}}",
+        ))
+        responses.push(bq_http_response(
+            429u16,
+            "Too Many Requests",
+            "{\"error\":{\"code\":429,\"message\":\"quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}",
+        ))
+        let env = bq_test_env(responses)?
+        let client = bq_loopback_client(env.port, .BearerToken { token: "super-secret-token-value" })?
+        let client_raws = env.client_raws.clone()
+        provide { BqTestNet(env.port, move client_raws) } {
+            let e400 = bq_query_error(mut client, "SELECT 1")
+            assert e400.kind == .Query
+            assert e400.code == 400i32
+            assert !e400.retryable
+            assert e400.message.contains("INVALID_ARGUMENT")
+            assert e400.message.contains("<redacted>")
+            assert !e400.message.contains("super-secret-token-value")
+
+            let e401 = bq_query_error(mut client, "SELECT 1")
+            assert e401.kind == .Auth
+            assert e401.code == 401i32
+            assert !e401.retryable
+            assert e401.message.contains("UNAUTHENTICATED")
+
+            let e429 = bq_query_error(mut client, "SELECT 1")
+            assert e429.kind == .Transient
+            assert e429.code == 429i32
+            assert e429.retryable
+            assert e429.message.contains("RESOURCE_EXHAUSTED")
+        }
+        bq_test_env_close(env)
+    }
+}
+
+test "service-account JWT exchange caches the Bearer token and redacts PEM errors" {
+    provide { fang.tls.FangTls, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let private_pem = bq_fixture("test_rsa_private.pem")?
+        let private_text = std.text.from_utf8_slice(private_pem.view_of()) ?? ""
+
+        let token_resp = bq_http_response(
+            200u16,
+            "OK",
+            "{\"access_token\":\"tok-abc123\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
+        )
+        let query_resp1 = bq_http_response(
+            200u16,
+            "OK",
+            "{\"jobReference\":{\"jobId\":\"j1\"},\"jobComplete\":true,\"schema\":{\"fields\":[{\"name\":\"x\",\"type\":\"INT64\"}]},\"rows\":[{\"f\":[{\"v\":\"1\"}]}],\"totalRows\":\"1\"}",
+        )
+        let query_resp2 = bq_http_response(
+            200u16,
+            "OK",
+            "{\"jobReference\":{\"jobId\":\"j2\"},\"jobComplete\":true,\"schema\":{\"fields\":[{\"name\":\"x\",\"type\":\"INT64\"}]},\"rows\":[{\"f\":[{\"v\":\"2\"}]}],\"totalRows\":\"1\"}",
+        )
+        let responses: Vec<str> = []
+        responses.push(token_resp)
+        responses.push(query_resp1)
+        responses.push(query_resp2)
+        let env = bq_test_env(responses)?
+        let auth = Auth.ServiceAccountJwt {
+            client_email: "svc@example.iam.gserviceaccount.com",
+            private_key_pem: private_text.clone(),
+            token_uri: "http://localhost:${env.port}/token",
+        }
+        let client = bq_loopback_client(env.port, auth)?
+        let client_raws = env.client_raws.clone()
+        provide { BqTestNet(env.port, move client_raws) } {
+            let r1 = client.query("SELECT 1")?
+            assert r1.rows[0][0] == fang.core.Value.I64(1i64)
+            let r2 = client.query("SELECT 2")?
+            assert r2.rows[0][0] == fang.core.Value.I64(2i64)
+        }
+        bq_test_env_close(env)
+
+        let bad_desc = json_quoted("invalid key $private_text")
+        let bad_body = "{\"error\":\"invalid_grant\",\"error_description\":$bad_desc}"
+        let responses2: Vec<str> = []
+        responses2.push(bq_http_response(400u16, "Bad Request", bad_body))
+        let env2 = bq_test_env(responses2)?
+        let auth2 = Auth.ServiceAccountJwt {
+            client_email: "svc@example.iam.gserviceaccount.com",
+            private_key_pem: private_text.clone(),
+            token_uri: "http://localhost:${env2.port}/token",
+        }
+        let client2 = bq_loopback_client(env2.port, auth2)?
+        let client_raws2 = env2.client_raws.clone()
+        provide { BqTestNet(env2.port, move client_raws2) } {
+            let err = bq_query_error(mut client2, "SELECT 1")
+            assert err.kind == .Auth
+            assert err.message.contains("<redacted>")
+            assert !err.message.contains("BEGIN PRIVATE KEY")
+        }
+        bq_test_env_close(env2)
+    }
+}
+
+test "table metadata, 404 table lookup and dataset_exists work over loopback HTTP" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push(bq_http_response(
+            200u16,
+            "OK",
+            r#"{"type":"TABLE","lastModifiedTime":"1700000000000","etag":"etag-1","numRows":"42","numBytes":"1024","schema":{"fields":[{"name":"id","type":"INTEGER","mode":"REQUIRED"},{"name":"label","type":"STRING","mode":"NULLABLE"}]},"streamingBuffer":{"estimatedBytes":"0"}}"#,
+        ))
+        responses.push(bq_http_response(
+            404u16,
+            "Not Found",
+            "{\"error\":{\"code\":404,\"message\":\"Not found\",\"status\":\"NOT_FOUND\"}}",
+        ))
+        responses.push(bq_http_response(
+            404u16,
+            "Not Found",
+            "{\"error\":{\"code\":404,\"message\":\"Not found\",\"status\":\"NOT_FOUND\"}}",
+        ))
+        responses.push(bq_http_response(200u16, "OK", "{\"kind\":\"bigquery#dataset\"}"))
+        let env = bq_test_env(responses)?
+        let client = bq_loopback_client(env.port, .EmulatorAnonymous)?
+        let client_raws = env.client_raws.clone()
+        provide { BqTestNet(env.port, move client_raws) } {
+            let meta = client.get_table_meta("ds", "tbl")?
+            let m = match meta {
+                .Some(v) => v,
+                .None => fail fang.core.Error.new(.Protocol, "expected table metadata"),
+            }
+            assert m.table_type == "TABLE"
+            assert m.last_modified_time == "1700000000000"
+            assert m.etag == "etag-1"
+            assert m.num_rows == 42u64
+            assert m.num_bytes == 1024u64
+            assert m.has_streaming_buffer
+            assert m.columns.len() == 2u64
+            assert m.columns[0].name == "id"
+            assert m.columns[0].type_name == "INTEGER"
+            assert !m.columns[0].nullable
+            assert m.columns[1].name == "label"
+            assert m.columns[1].type_name == "STRING"
+            assert m.columns[1].nullable
+            assert client.get_table_meta("ds", "missing")? is .None
+            assert !client.dataset_exists("missing")?
+            assert client.dataset_exists("ds")?
+        }
+        bq_test_env_close(env)
+    }
+}
+
+test "BigQuery TIMESTAMP numbers convert to canonical ISO-8601 UTC" {
+    let limits = fang.core.Limits {}
+    assert decode_text_value("1.611864E9", "TIMESTAMP", limits)?
+        == fang.core.Value.Timestamp("2021-01-28T20:00:00Z")
+    assert decode_text_value("1.611864e9", "TIMESTAMP", limits)?
+        == fang.core.Value.Timestamp("2021-01-28T20:00:00Z")
+    assert decode_text_value("1704067200.123456", "TIMESTAMP", limits)?
+        == fang.core.Value.Timestamp("2024-01-01T00:00:00.123456Z")
+    assert decode_text_value("-1", "TIMESTAMP", limits)?
+        == fang.core.Value.Timestamp("1969-12-31T23:59:59Z")
+    assert decode_text_value("-0.5", "TIMESTAMP", limits)?
+        == fang.core.Value.Timestamp("1969-12-31T23:59:59.5Z")
+    assert decode_text_value("-1.5", "TIMESTAMP", limits)?
+        == fang.core.Value.Timestamp("1969-12-31T23:59:58.5Z")
+    assert decode_text_value("2024-01-02T03:04:05Z", "TIMESTAMP", limits)?
+        == fang.core.Value.Timestamp("2024-01-02T03:04:05Z")
+    assert decode_text_value("2024-02-03 04:05:06", "TIMESTAMP", limits)?
+        == fang.core.Value.Timestamp("2024-02-03 04:05:06")
+    let bad = try {
+        let _ = decode_text_value("not-a-timestamp", "TIMESTAMP", limits)?
+        fang.core.Error.new(.Protocol, "expected invalid timestamp")
+    } catch {
+        e => e,
+    }
+    assert bad.kind == .Protocol
+}
+
+test "URL components reject dot segments and percent encoding" {
+    let err1 = bq_config_error(Config {
+        project_id: ".",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://127.0.0.1:9050",
+        allow_insecure_loopback_http: true,
+    })
+    assert err1.kind == .InvalidConfig
+    let err2 = bq_config_error(Config {
+        project_id: "..",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://127.0.0.1:9050",
+        allow_insecure_loopback_http: true,
+    })
+    assert err2.kind == .InvalidConfig
+    let err3 = bq_config_error(Config {
+        project_id: "a%2fb",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://127.0.0.1:9050",
+        allow_insecure_loopback_http: true,
+    })
+    assert err3.kind == .InvalidConfig
+    let err4 = bq_config_error(Config {
+        project_id: "a/b",
+        auth: .EmulatorAnonymous,
+        endpoint: "http://127.0.0.1:9050",
+        allow_insecure_loopback_http: true,
+    })
+    assert err4.kind == .InvalidConfig
+
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        let client = bq_loopback_client(9050u16, .EmulatorAnonymous)?
+        let ds_err = try {
+            let _ = client.query_with_options("SELECT 1", QueryOptions { default_dataset: ".." })?
+            fang.core.Error.new(.Protocol, "expected dataset rejection")
+        } catch {
+            e => e,
+        }
+        assert ds_err.kind == .InvalidConfig
+        let table_err = try {
+            let _ = client.get_table_meta("ds", "a%2fb")?
+            fang.core.Error.new(.Protocol, "expected table rejection")
+        } catch {
+            e => e,
+        }
+        assert table_err.kind == .InvalidConfig
+        let job_err = try {
+            let _ = client.get_job_status("..")?
+            fang.core.Error.new(.Protocol, "expected job rejection")
+        } catch {
+            e => e,
+        }
+        assert job_err.kind == .InvalidConfig
+    }
+}
+
+test "HTTP 403 rate limits map to Transient and 409 maps to non-retryable Conflict" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push(bq_http_response(
+            403u16,
+            "Forbidden",
+            "{\"error\":{\"code\":403,\"message\":\"Quota exceeded\",\"errors\":[{\"message\":\"Quota exceeded\",\"reason\":\"rateLimitExceeded\"}],\"status\":\"PERMISSION_DENIED\"}}",
+        ))
+        responses.push(bq_http_response(
+            409u16,
+            "Conflict",
+            "{\"error\":{\"code\":409,\"message\":\"Already exists\",\"errors\":[{\"message\":\"Already exists\",\"reason\":\"alreadyExists\"}],\"status\":\"ALREADY_EXISTS\"}}",
+        ))
+        let env = bq_test_env(responses)?
+        let client = bq_loopback_client(env.port, .EmulatorAnonymous)?
+        let client_raws = env.client_raws.clone()
+        provide { BqTestNet(env.port, move client_raws) } {
+            let e403 = bq_query_error(mut client, "SELECT 1")
+            assert e403.kind == .Transient
+            assert e403.retryable
+            let e409 = bq_query_error(mut client, "SELECT 1")
+            assert e409.kind == .Conflict
+            assert !e409.retryable
+        }
+        bq_test_env_close(env)
+    }
+}
+
+test "query POST includes a unique requestId and huge expires_in does not overflow" {
+    provide { fang.tls.FangTls, std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let resp1 = bq_http_response(
+            200u16,
+            "OK",
+            "{\"jobReference\":{\"jobId\":\"j1\"},\"jobComplete\":true,\"schema\":{\"fields\":[{\"name\":\"x\",\"type\":\"INT64\"}]},\"rows\":[{\"f\":[{\"v\":\"1\"}]}],\"totalRows\":\"1\"}",
+        )
+        let resp2 = bq_http_response(
+            200u16,
+            "OK",
+            "{\"jobReference\":{\"jobId\":\"j2\"},\"jobComplete\":true,\"schema\":{\"fields\":[{\"name\":\"x\",\"type\":\"INT64\"}]},\"rows\":[{\"f\":[{\"v\":\"2\"}]}],\"totalRows\":\"1\"}",
+        )
+        let responses: Vec<str> = []
+        responses.push(resp1)
+        responses.push(resp2)
+        let env = bq_test_env(responses)?
+        let client = bq_loopback_client(env.port, .EmulatorAnonymous)?
+        let client_raws = env.client_raws.clone()
+        provide { BqTestNet(env.port, move client_raws) } {
+            let _ = client.query("SELECT 1")?
+            let _ = client.query("SELECT 1")?
+        }
+        let reqs = bq_capture_requests(env)
+        assert reqs.len() == 2u64
+        assert reqs[0].contains("\"requestId\":\"")
+        assert reqs[1].contains("\"requestId\":\"")
+        assert reqs[0] != reqs[1]
+
+        let private_pem = bq_fixture("test_rsa_private.pem")?
+        let private_text = std.text.from_utf8_slice(private_pem.view_of()) ?? ""
+        let token_resp = bq_http_response(
+            200u16,
+            "OK",
+            "{\"access_token\":\"tok-huge\",\"expires_in\":18446744073709551615}",
+        )
+        let query_resp = bq_http_response(
+            200u16,
+            "OK",
+            "{\"jobReference\":{\"jobId\":\"jh\"},\"jobComplete\":true,\"schema\":{\"fields\":[{\"name\":\"x\",\"type\":\"INT64\"}]},\"rows\":[{\"f\":[{\"v\":\"9\"}]}],\"totalRows\":\"1\"}",
+        )
+        let responses2: Vec<str> = []
+        responses2.push(token_resp)
+        responses2.push(query_resp)
+        let env2 = bq_test_env(responses2)?
+        let auth2 = Auth.ServiceAccountJwt {
+            client_email: "svc@example.iam.gserviceaccount.com",
+            private_key_pem: private_text,
+            token_uri: "http://localhost:${env2.port}/token",
+        }
+        let client2 = bq_loopback_client(env2.port, auth2)?
+        let client_raws2 = env2.client_raws.clone()
+        provide { BqTestNet(env2.port, move client_raws2) } {
+            let result = client2.query("SELECT 9")?
+            assert result.rows[0][0] == fang.core.Value.I64(9i64)
+        }
+        bq_test_env_close(env2)
+    }
+}
+
+test "REPEATED and RECORD columns fail closed as Unsupported" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push(bq_http_response(
+            200u16,
+            "OK",
+            "{\"jobReference\":{\"jobId\":\"jr1\"},\"jobComplete\":true,\"schema\":{\"fields\":[{\"name\":\"xs\",\"type\":\"INT64\",\"mode\":\"REPEATED\"}]},\"rows\":[{\"f\":[{\"v\":[{\"v\":\"1\"}]}]}],\"totalRows\":\"1\"}",
+        ))
+        responses.push(bq_http_response(
+            200u16,
+            "OK",
+            "{\"jobReference\":{\"jobId\":\"jr2\"},\"jobComplete\":true,\"schema\":{\"fields\":[{\"name\":\"rec\",\"type\":\"RECORD\"}]},\"rows\":[{\"f\":[{\"v\":{\"f\":[{\"v\":\"1\"}]}}]}],\"totalRows\":\"1\"}",
+        ))
+        let env = bq_test_env(responses)?
+        let client = bq_loopback_client(env.port, .EmulatorAnonymous)?
+        let client_raws = env.client_raws.clone()
+        provide { BqTestNet(env.port, move client_raws) } {
+            let e1 = bq_query_error(mut client, "SELECT [1]")
+            assert e1.kind == .Unsupported
+            let e2 = bq_query_error(mut client, "SELECT STRUCT(1 AS a)")
+            assert e2.kind == .Unsupported
+        }
+        bq_test_env_close(env)
+    }
+}
+
+test "query POST timeout is not retryable" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push("")
+        let env = bq_test_env(responses)?
+        let client = Client.new(Config {
+            project_id: "test-project",
+            auth: .EmulatorAnonymous,
+            endpoint: "http://localhost:${env.port}",
+            allow_insecure_loopback_http: true,
+            limits: fang.core.Limits { io_timeout_ms: 100u64 },
+        })?
+        let client_raws = env.client_raws.clone()
+        provide { BqTestNet(env.port, move client_raws) } {
+            let err = bq_query_error(mut client, "SELECT 1")
+            assert err.kind == .Timeout
+            assert !err.retryable
+        }
+        bq_test_env_close(env)
+    }
+}
+
+test "quote_ident escapes backticks and backslashes" {
+    assert quote_ident("plain") == "`plain`"
+    assert quote_ident("a`b") == "`a\\`b`"
+    assert quote_ident("a\\b") == "`a\\\\b`"
+    assert quote_ident("") == "``"
+}

@@ -369,13 +369,13 @@ pub fn login_reply_decode(
                     packet_size = .Some(size)
                 }
                 if change.transaction_descriptor is .Some(desc) {
-                    if change.change_type == ENV_BEGIN_TRANSACTION {
-                        transaction_descriptor = desc
-                    } else if change.change_type == ENV_COMMIT_TRANSACTION
-                        || change.change_type == ENV_ROLLBACK_TRANSACTION
-                    {
+                    if change.transaction_clear {
                         transaction_descriptor = 0u64
+                    } else {
+                        transaction_descriptor = desc
                     }
+                } else if change.change_type == ENV_RESET_CONNECTION_ACK {
+                    transaction_descriptor = 0u64
                 }
                 env_changes.push(change)
             }

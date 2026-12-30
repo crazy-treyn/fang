@@ -1,0 +1,15 @@
+/// Pure-Blood Snowflake client: SQL API v2, internal Session/Query protocol,
+/// and RS256 key-pair JWT / PAT / OAuth / password authentication.
+///
+/// Capabilities stay limited to Clock and Net; TLS and OpenSSL crypto come
+/// exclusively from fang.tls. Secrets are scrubbed from diagnostics.
+Package {
+    name: "fang.snowflake"
+    version: "0.1.0"
+    caps: [.Clock, .Net]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "fang.core" }
+        Dep { name: "fang.tls", caps: [.Clock, .Net], allow_ffi: true }
+    ]
+}

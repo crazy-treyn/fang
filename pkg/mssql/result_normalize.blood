@@ -1,0 +1,340 @@
+/// Compatibility normalization for real SQL Server result token streams.
+///
+/// SQL Server 2022 sends DECIMALN/NUMERICN metadata MaxLen=17 with compact
+/// per-row value lengths, while fang.tds expects the precision-derived fixed
+/// length for both. It also emits RETURNSTATUS (0x79) around EXEC statements.
+/// This pass rewrites decimal metadata/value lengths to the precision-derived
+/// fixed length, pads compact decimal magnitudes with high-order zero bytes
+/// and strips RETURNSTATUS tokens before handing the stream to fang.tds.
+namespace fang.mssql
+
+@derive(Copy, Eq)
+priv enum NormWire {
+    Fixed { len: u64 }
+    LenByte { len: u64 }
+    Decimal { expected: u64 }
+    U16Len { plp: bool }
+}
+
+priv fn norm_decimal_len(precision: u8) -> u64 {
+    if precision <= 9u8 {
+        5u64
+    } else if precision <= 19u8 {
+        9u64
+    } else if precision <= 28u8 {
+        13u64
+    } else {
+        17u64
+    }
+}
+
+priv fn norm_time_bytes(scale: u8) -> u64 fails { fang.core.Error } {
+    if scale <= 2u8 {
+        3u64
+    } else if scale <= 4u8 {
+        4u64
+    } else if scale <= 7u8 {
+        5u64
+    } else {
+        fail fang.core.Error.new(.Protocol, "unsupported TDS temporal scale")
+    }
+}
+
+priv fn norm_need(src: [u8], at: u64, count: u64) fails { fang.core.Error } {
+    if at > src.len() || count > src.len() - at {
+        fail fang.core.Error.new(.Protocol, "truncated TDS result payload")
+    }
+}
+
+priv fn norm_copy(mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64) fails { fang.core.Error } {
+    if start > end || end > src.len() {
+        fail fang.core.Error.new(.Protocol, "invalid TDS result span")
+    }
+    out.push_bytes(src[start..end])
+}
+
+priv fn norm_parse_column(
+    src: [u8],
+    mut at: u64,
+    mut out: std.bytes.Bytes,
+) -> NormWire fails { fang.core.Error } {
+    norm_need(src, at, 4u64)?
+    norm_copy(mut out, src, at, at + 4u64)?
+    at += 4u64
+    norm_need(src, at, 2u64)?
+    norm_copy(mut out, src, at, at + 2u64)?
+    at += 2u64
+    norm_need(src, at, 1u64)?
+    let code = src[at]
+    out.push_byte(code)
+    at += 1u64
+    let wire: NormWire = match code {
+        0x30u8 => NormWire.Fixed { len: 1u64 }
+        0x34u8 => NormWire.Fixed { len: 2u64 }
+        0x38u8 => NormWire.Fixed { len: 4u64 }
+        0x7Fu8 => NormWire.Fixed { len: 8u64 }
+        0x32u8 => NormWire.Fixed { len: 1u64 }
+        0x3Bu8 => NormWire.Fixed { len: 4u64 }
+        0x3Eu8 => NormWire.Fixed { len: 8u64 }
+        0x3Au8 => NormWire.Fixed { len: 4u64 }
+        0x3Du8 => NormWire.Fixed { len: 8u64 }
+        0x3Cu8 => NormWire.Fixed { len: 8u64 }
+        0x7Au8 => NormWire.Fixed { len: 4u64 }
+        0x26u8 | 0x68u8 | 0x6Du8 | 0x6Eu8 | 0x6Fu8 => {
+            norm_need(src, at, 1u64)?
+            let max_len = src[at].to_u64()
+            out.push_byte(src[at])
+            at += 1u64
+            if code == 0x68u8 && max_len != 1u64 {
+                fail fang.core.Error.new(.Protocol, "unsupported TDS bit length")
+            }
+            NormWire.LenByte { len: max_len }
+        }
+        0x6Au8 | 0x6Cu8 => {
+            norm_need(src, at, 3u64)?
+            let precision = src[at + 1u64]
+            let scale = src[at + 2u64]
+            let _ = scale
+            let expected = norm_decimal_len(precision)
+            out.push_byte(expected.to_u8())
+            out.push_byte(precision)
+            out.push_byte(src[at + 2u64])
+            at += 3u64
+            NormWire.Decimal { expected }
+        }
+        0x24u8 => {
+            norm_need(src, at, 1u64)?
+            out.push_byte(src[at])
+            at += 1u64
+            NormWire.LenByte { len: 16u64 }
+        }
+        0x28u8 => NormWire.LenByte { len: 3u64 }
+        0x29u8 | 0x2Au8 | 0x2Bu8 => {
+            norm_need(src, at, 1u64)?
+            let scale = src[at]
+            out.push_byte(scale)
+            at += 1u64
+            let time_len = norm_time_bytes(scale)?
+            let len = if code == 0x29u8 {
+                time_len
+            } else if code == 0x2Au8 {
+                time_len + 3u64
+            } else {
+                time_len + 5u64
+            }
+            NormWire.LenByte { len }
+        }
+        0xA7u8 | 0xAFu8 => {
+            norm_need(src, at, 7u64)?
+            let max_len = std.bytes.load_u16_le(src, at).to_u64()
+            norm_copy(mut out, src, at, at + 7u64)?
+            at += 7u64
+            NormWire.U16Len { plp: max_len == 0xFFFFu64 }
+        }
+        0xE7u8 | 0xEFu8 => {
+            norm_need(src, at, 7u64)?
+            let max_len = std.bytes.load_u16_le(src, at).to_u64()
+            norm_copy(mut out, src, at, at + 7u64)?
+            at += 7u64
+            NormWire.U16Len { plp: max_len == 0xFFFFu64 }
+        }
+        0xA5u8 | 0xADu8 => {
+            norm_need(src, at, 2u64)?
+            let max_len = std.bytes.load_u16_le(src, at).to_u64()
+            norm_copy(mut out, src, at, at + 2u64)?
+            at += 2u64
+            NormWire.U16Len { plp: max_len == 0xFFFFu64 }
+        }
+        _ => fail fang.core.Error.new(.Protocol, "unsupported TDS result column type"),
+    }
+    norm_need(src, at, 1u64)?
+    let name_chars = src[at].to_u64()
+    out.push_byte(src[at])
+    at += 1u64
+    let name_bytes = name_chars * 2u64
+    norm_need(src, at, name_bytes)?
+    norm_copy(mut out, src, at, at + name_bytes)?
+    at += name_bytes
+    wire
+}
+
+priv fn norm_parse_u16_len_value(
+    src: [u8],
+    mut at: u64,
+    mut out: std.bytes.Bytes,
+    plp: bool,
+) fails { fang.core.Error } {
+    if plp {
+        norm_need(src, at, 8u64)?
+        let declared = std.bytes.load_u64_le(src, at)
+        norm_copy(mut out, src, at, at + 8u64)?
+        at += 8u64
+        if declared == std.u64.MAX { return }
+        while true {
+            norm_need(src, at, 4u64)?
+            let chunk_len = std.bytes.load_u32_le(src, at).to_u64()
+            norm_copy(mut out, src, at, at + 4u64)?
+            at += 4u64
+            if chunk_len == 0u64 { return }
+            norm_need(src, at, chunk_len)?
+            norm_copy(mut out, src, at, at + chunk_len)?
+            at += chunk_len
+        }
+    } else {
+        norm_need(src, at, 2u64)?
+        let length = std.bytes.load_u16_le(src, at).to_u64()
+        norm_copy(mut out, src, at, at + 2u64)?
+        at += 2u64
+        if length == 0xFFFFu64 { return }
+        norm_need(src, at, length)?
+        norm_copy(mut out, src, at, at + length)?
+        at += length
+    }
+}
+
+priv fn norm_parse_value(
+    src: [u8],
+    mut at: u64,
+    wire: NormWire,
+    mut out: std.bytes.Bytes,
+) fails { fang.core.Error } {
+    match wire {
+        .Fixed { len } => {
+            norm_need(src, at, len)?
+            norm_copy(mut out, src, at, at + len)?
+            at += len
+        }
+        .U16Len { plp } => norm_parse_u16_len_value(src, mut at, mut out, plp)?
+        .LenByte { len } => {
+            let _ = len
+            norm_need(src, at, 1u64)?
+            let length = src[at].to_u64()
+            out.push_byte(src[at])
+            at += 1u64
+            if length == 0u64 { return }
+            norm_need(src, at, length)?
+            norm_copy(mut out, src, at, at + length)?
+            at += length
+        }
+        .Decimal { expected } => {
+            norm_need(src, at, 1u64)?
+            let length = src[at].to_u64()
+            at += 1u64
+            if length == 0u64 {
+                out.push_byte(0u8)
+                return
+            }
+            norm_need(src, at, length)?
+            if length > expected {
+                fail fang.core.Error.new(.Protocol, "decimal value exceeds expected length")
+            }
+            out.push_byte(expected.to_u8())
+            norm_copy(mut out, src, at, at + length)?
+            at += length
+            let pad = expected - length
+            for _ in 0..pad {
+                out.push_byte(0u8)
+            }
+        }
+    }
+}
+
+priv fn normalize_payload_inner(src: [u8]) -> Vec<u8> fails { fang.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64u64)
+    let columns: Vec<NormWire> = []
+    let at: u64 = 0u64
+    while at < src.len() {
+        let token = src[at]
+        at += 1u64
+        match token {
+            0x81u8 => {
+                norm_need(src, at, 2u64)?
+                let count = std.bytes.load_u16_le(src, at).to_u64()
+                if count == 0xFFFFu64 {
+                    fail fang.core.Error.new(.Protocol, "no metadata result token")
+                }
+                out.push_byte(0x81u8)
+                norm_copy(mut out, src, at, at + 2u64)?
+                at += 2u64
+                columns.clear()
+                for _ in 0..count {
+                    let wire = norm_parse_column(src, mut at, mut out)?
+                    columns.push(move wire)
+                }
+            }
+            0xD1u8 => {
+                out.push_byte(0xD1u8)
+                for i in 0..columns.len() {
+                    norm_parse_value(src, mut at, columns[i], mut out)?
+                }
+            }
+            0xD2u8 => {
+                out.push_byte(0xD2u8)
+                let bitmap_len = (columns.len() + 7u64) / 8u64
+                norm_need(src, at, bitmap_len)?
+                let bitmap_at = at
+                norm_copy(mut out, src, at, at + bitmap_len)?
+                at += bitmap_len
+                for i in 0..columns.len() {
+                    let byte = src[bitmap_at + i / 8u64]
+                    let bit = (i % 8u64).to_u8()
+                    let is_null = ((byte >> bit) & 1u8) != 0u8
+                    if !is_null {
+                        norm_parse_value(src, mut at, columns[i], mut out)?
+                    }
+                }
+            }
+            0x79u8 => {
+                // RETURNSTATUS token carries a 4-byte status code; fang.tds
+                // does not model it, so strip it from the stream.
+                norm_need(src, at, 4u64)?
+                at += 4u64
+            }
+            0xA4u8 | 0xA5u8 | 0xA9u8 => {
+                // TABNAME, COLINFO and ORDER carry length-prefixed metadata
+                // that does not change decoded values.
+                norm_need(src, at, 2u64)?
+                let length = std.bytes.load_u16_le(src, at).to_u64()
+                norm_need(src, at, 2u64 + length)?
+                at += 2u64 + length
+            }
+            0xAAu8 | 0xABu8 | 0xADu8 | 0xE3u8 => {
+                norm_need(src, at, 2u64)?
+                let length = std.bytes.load_u16_le(src, at).to_u64()
+                norm_need(src, at, 2u64 + length)?
+                out.push_byte(token)
+                norm_copy(mut out, src, at, at + 2u64 + length)?
+                at += 2u64 + length
+            }
+            0xFDu8 | 0xFEu8 | 0xFFu8 => {
+                norm_need(src, at, 12u64)?
+                out.push_byte(token)
+                norm_copy(mut out, src, at, at + 12u64)?
+                at += 12u64
+            }
+            _ => fail fang.core.Error.new(.Protocol, "unsupported TDS result token"),
+        }
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Return a normalized copy of a TDS result token stream, or the original
+/// bytes when the stream uses tokens outside the known result subset so the
+/// main decoder can report its normal explicit error.
+priv fn normalize_result_payload(src: [u8]) -> Vec<u8> {
+    let normalized: Result<Vec<u8>, fang.core.Error> = try {
+        let value = normalize_payload_inner(src)?
+        let ok: Result<Vec<u8>, fang.core.Error> = .Ok(value)
+        ok
+    } catch {
+        e => .Err(e),
+    }
+    match move normalized {
+        .Ok(value) => value,
+        .Err(_) => {
+            let copy = std.bytes.Bytes.with_capacity(src.len())
+            copy.push_bytes(src)
+            std.bytes.Bytes.into_vec(copy)
+        }
+    }
+}

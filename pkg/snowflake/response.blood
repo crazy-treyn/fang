@@ -1,0 +1,849 @@
+/// Snowflake JSON response decoding for SQL API v2 and internal Session results.
+namespace fang.snowflake
+
+priv fn resp_u64_to_u8(n: u64) -> u8 {
+    if n > 255u64 { 255u8 } else { n.to_u8() }
+}
+
+priv fn resp_parse_i64_opt(text: str) -> Option<i64> {
+    try {
+        Option.Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn resp_parse_f64_opt(text: str) -> Option<f64> {
+    try {
+        Option.Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn resp_code_i32(code: str) -> i32 {
+    let trimmed = code.trim()
+    if trimmed.is_empty() {
+        return 0i32
+    }
+    let parsed = resp_parse_i64_opt(trimmed)
+    match parsed {
+        .Some(n) => {
+            if n > 2_147_483_647i64 || n < -2_147_483_648i64 {
+                0i32
+            } else {
+                n.to_i32()
+            }
+        }
+        .None => 0i32,
+    }
+}
+
+priv fn resp_decode_binary(text: str) -> Vec<u8> {
+    if text.is_empty() {
+        return Vec.new()
+    }
+    let hex = try {
+        Option.Some(std.enc.hex_decode_vec(text)?)
+    } catch {
+        std.Malformed { .. } => Option<Vec<u8>>.None,
+    }
+    match hex {
+        Option.Some(v) => v,
+        Option.None => {
+            let raw = std.bytes.of_str(text)
+            let b64 = try {
+                Option.Some(std.enc.base64_decode_vec(raw, .Standard)?)
+            } catch {
+                std.Malformed { .. } => Option<Vec<u8>>.None,
+            }
+            match b64 {
+                Option.Some(v) => v,
+                Option.None => raw,
+            }
+        }
+    }
+}
+
+priv fn resp_cell_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let kind = c.kind()?
+    match kind {
+        .Null => {
+            c.as_null()?
+            ""
+        }
+        .Str => c.as_str()?,
+        .Bool => {
+            if c.as_bool()? { "true" } else { "false" }
+        }
+        .Number => {
+            let raw = c.raw()?
+            std.text.from_utf8_slice(raw) ?? ""
+        }
+        .Array => {
+            let raw = c.raw()?
+            std.text.from_utf8_slice(raw) ?? ""
+        }
+        .Object => {
+            let raw = c.raw()?
+            std.text.from_utf8_slice(raw) ?? ""
+        }
+    }
+}
+
+priv fn resp_push_two(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10u64 {
+        out.push_byte('0')
+    }
+    out.push_u64(n)
+}
+
+/// Trim trailing zeros from a wire fractional-seconds string.
+priv fn resp_trim_fraction(frac: str) -> Option<str> {
+    let i: u64 = 0
+    while i < frac.len() {
+        let b = frac.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    let end = frac.len()
+    while end > 0u64 && frac.byte(end - 1u64) == '0' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .Some("")
+    }
+    .Some(frac[0..end].clone())
+}
+
+/// Convert Snowflake wire date (`<days since 1970-01-01>` or ISO from emulators).
+priv fn resp_iso_date(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed_date = try {
+        Option.Some(std.time.parse_date(trimmed)?)
+    } catch {
+        std.Malformed { .. } => Option<std.time.Date>.None,
+    }
+    match parsed_date {
+        .Some(d) => return .Some(std.time.format_date(d)),
+        .None => (),
+    }
+    let days = match resp_parse_i64_opt(trimmed) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        return .None
+    }
+    let date = std.time.civil_from_days(days)
+    .Some(std.time.format_date(date))
+}
+
+/// Convert UTC epoch seconds plus wire fractional digits to canonical ISO-8601.
+priv fn resp_iso_from_seconds(secs: i64, frac: str) -> Option<str> {
+    if secs < -900_000_000_000i64 || secs > 900_000_000_000i64 {
+        return .None
+    }
+    let clean_frac = match resp_trim_fraction(frac) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let day: i64 = 0
+    let sod: i64 = 0
+    if secs >= 0i64 {
+        day = secs / 86_400i64
+        sod = secs % 86_400i64
+    } else {
+        let pos = -secs
+        let d = (pos - 1i64) / 86_400i64 + 1i64
+        day = -d
+        sod = d * 86_400i64 - pos
+    }
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY {
+        return .None
+    }
+    let date = std.time.civil_from_days(day)
+    let date_text = std.time.format_date(date)
+    let hour = (sod / 3_600i64).to_u64()
+    let minute = ((sod % 3_600i64) / 60i64).to_u64()
+    let second = (sod % 60i64).to_u64()
+    let out = std.bytes.Bytes.with_capacity(32u64 + clean_frac.len())
+    out.push_str(date_text)
+    out.push_byte('T')
+    resp_push_two(mut out, hour)
+    out.push_byte(':')
+    resp_push_two(mut out, minute)
+    out.push_byte(':')
+    resp_push_two(mut out, second)
+    if !clean_frac.is_empty() {
+        out.push_byte('.')
+        out.push_str(clean_frac)
+    }
+    out.push_byte('Z')
+    try {
+        Option.Some(out.into_str()?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+/// Build the 9-digit complement of a positive fractional-seconds string.
+priv fn resp_frac_complement(frac: str) -> Option<str> {
+    let i: u64 = 0
+    while i < frac.len() {
+        let b = frac.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    let nanos: u64 = 0
+    let k: u64 = 0
+    while k < 9u64 {
+        let digit: u64 = if k < frac.len() {
+            (frac.byte(k) - '0').to_u64()
+        } else {
+            0u64
+        }
+        nanos = nanos * 10u64 + digit
+        k += 1u64
+    }
+    let comp = 1_000_000_000u64 - nanos
+    if comp == 0u64 {
+        return .Some("")
+    }
+    let out = std.bytes.Bytes.with_capacity(9u64)
+    for p in [100_000_000u64, 10_000_000u64, 1_000_000u64, 100_000u64,
+              10_000u64, 1_000u64, 100u64, 10u64, 1u64] {
+        let digit = ((comp / p) % 10u64).to_u8()
+        out.push_byte('0' + digit)
+    }
+    try {
+        Option.Some(out.into_str()?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+/// Convert Snowflake timestamp wire formats to canonical ISO-8601 UTC.
+///
+/// Documented wire forms are `<secs>.<frac>` (NTZ/LTZ) and
+/// `<secs>.<frac> <offset_minutes_plus_1440>` (TZ). Already-ISO emulator
+/// strings pass through trimmed.
+priv fn resp_iso_timestamp(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let mut_contains_colon = false
+    let mut_contains_t = false
+    for b in raw {
+        if b == ':' {
+            mut_contains_colon = true
+        }
+        if b == 'T' || b == 't' {
+            mut_contains_t = true
+        }
+    }
+    if mut_contains_colon || mut_contains_t {
+        return .Some(trimmed.clone())
+    }
+    let space = raw.len()
+    let k: u64 = 0
+    while k < raw.len() {
+        if raw[k] == ' ' || raw[k] == '\t' {
+            space = k
+            break
+        }
+        k += 1u64
+    }
+    if space < raw.len() {
+        let offset_text = trimmed[space..].trim()
+        if resp_parse_i64_opt(offset_text) is .None {
+            return .None
+        }
+    }
+    let main = trimmed[0..space]
+    let dot = main.len()
+    let j: u64 = 0
+    while j < main.len() {
+        if main.byte(j) == '.' {
+            dot = j
+            break
+        }
+        j += 1u64
+    }
+    let secs_text = main[0..dot]
+    let frac_text = if dot < main.len() { main[dot + 1u64..main.len()] } else { "" }
+    let secs = match resp_parse_i64_opt(secs_text) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let clean_frac = match resp_trim_fraction(frac_text) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let mut_secs = secs
+    let mut_frac = frac_text.clone()
+    if secs_text.starts_with("-") && !clean_frac.is_empty() {
+        mut_secs = mut_secs - 1i64
+        mut_frac = match resp_frac_complement(frac_text) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+    }
+    resp_iso_from_seconds(mut_secs, mut_frac)
+}
+
+priv fn resp_cell_value(
+    c: std.json.Cursor,
+    type_name: str,
+    scale: u8,
+) -> fang.core.Value fails { std.json.Bad } {
+    let kind = c.kind()?
+    if kind is .Null {
+        c.as_null()?
+        return .Null
+    }
+    let text = resp_cell_text(c)?
+    if type_name == "boolean" || type_name == "bool" {
+        let low = std.text.ascii_lower_str(text.trim())
+        if low == "true" || low == "1" {
+            return .Bool(true)
+        }
+        if low == "false" || low == "0" {
+            return .Bool(false)
+        }
+        return .Str(text)
+    }
+    if type_name == "fixed" || type_name == "number" || type_name == "decimal"
+        || type_name == "numeric" || type_name == "int" || type_name == "integer"
+        || type_name == "bigint" || type_name == "smallint"
+    {
+        if scale > 0u8 {
+            return .Decimal(text)
+        }
+        let parsed = resp_parse_i64_opt(text.trim())
+        match parsed {
+            .Some(n) => return .I64(n),
+            .None => return .Decimal(text),
+        }
+    }
+    if type_name == "real" || type_name == "float" || type_name == "double"
+        || type_name == "float8" || type_name == "doubleprecision"
+    {
+        let parsed = resp_parse_f64_opt(text.trim())
+        match parsed {
+            .Some(f) => return .F64(f),
+            .None => return .Str(text),
+        }
+    }
+    if type_name == "binary" || type_name == "varbinary" {
+        return .Bytes(resp_decode_binary(text))
+    }
+    if type_name == "date" {
+        match resp_iso_date(text) {
+            .Some(iso) => return .Date(iso),
+            .None => return .Date(text),
+        }
+    }
+    if type_name.starts_with("timestamp") {
+        match resp_iso_timestamp(text) {
+            .Some(iso) => return .Timestamp(iso),
+            .None => return .Timestamp(text),
+        }
+    }
+    .Str(text)
+}
+
+priv fn resp_parse_columns(row_type: std.json.Cursor) -> Vec<fang.core.ColumnMeta> fails { std.json.Bad } {
+    let cols: Vec<fang.core.ColumnMeta> = []
+    let it = row_type
+    loop {
+        match it.next_elem()? {
+            .Some(el) => {
+                let name = el.str_or("name", "")?
+                let raw_type = el.str_or("type", "")?
+                let type_name = std.text.ascii_lower_str(raw_type.trim())
+                let nullable = el.bool_or("nullable", true)?
+                let precision = resp_u64_to_u8(el.u64_or("precision", 0u64)?)
+                let scale = resp_u64_to_u8(el.u64_or("scale", 0u64)?)
+                cols.push(fang.core.ColumnMeta {
+                    name,
+                    type_name,
+                    nullable,
+                    precision,
+                    scale,
+                })
+            }
+            .None => break,
+        }
+    }
+    cols
+}
+
+priv fn resp_parse_rows(
+    rows_cursor: std.json.Cursor,
+    columns: Vec<fang.core.ColumnMeta>,
+) -> Vec<Vec<fang.core.Value>> fails { std.json.Bad } {
+    let rows: Vec<Vec<fang.core.Value>> = []
+    let rit = rows_cursor
+    loop {
+        match rit.next_elem()? {
+            .Some(row_c) => {
+                let row: Vec<fang.core.Value> = []
+                let cit = row_c
+                let col_i: u64 = 0
+                loop {
+                    match cit.next_elem()? {
+                        .Some(cell) => {
+                            let v = match columns.get_view(col_i) {
+                                .Some(col) => resp_cell_value(cell, col.type_name, col.scale)?,
+                                .None => resp_cell_value(cell, "text", 0u8)?,
+                            }
+                            row.push(v)
+                            col_i += 1u64
+                        }
+                        .None => break,
+                    }
+                }
+                rows.push(row)
+            }
+            .None => break,
+        }
+    }
+    rows
+}
+
+priv fn resp_array_len(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let it = c
+    let n: u64 = 0
+    loop {
+        match it.next_elem()? {
+            .Some(_) => n += 1u64,
+            .None => break,
+        }
+    }
+    n
+}
+
+priv fn resp_parse_sql_meta(
+    body: [u8],
+) -> (Vec<fang.core.ColumnMeta>, Option<u64>, u64, str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let handle = root.str_or("statementHandle", "")?
+    let meta = match root.opt_field("resultSetMetaData")? {
+        .Some(m) => m,
+        .None => return (Vec.new(), .None, 1u64, handle),
+    }
+    let num_rows = meta.opt_u64("numRows")?
+    let columns = match meta.opt_field("rowType")? {
+        .Some(rt) => resp_parse_columns(rt)?,
+        .None => Vec.new(),
+    }
+    let partition_count = match meta.opt_field("partitionInfo")? {
+        .Some(pi) => {
+            let n = resp_array_len(pi)?
+            if n == 0u64 { 1u64 } else { n }
+        }
+        .None => 1u64,
+    }
+    (columns, num_rows, partition_count, handle)
+}
+
+priv fn resp_parse_sql_rows_raw(
+    body: [u8],
+    columns: Vec<fang.core.ColumnMeta>,
+) -> Vec<Vec<fang.core.Value>> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    match root.opt_field("data")? {
+        .Some(data) => resp_parse_rows(data, columns)?,
+        .None => Vec.new(),
+    }
+}
+
+priv fn resp_opt_text(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(fc) => resp_cell_text(fc)?,
+        .None => "",
+    }
+}
+
+priv fn resp_parse_session_raw(
+    body: [u8],
+) -> (Vec<fang.core.ColumnMeta>, Vec<Vec<fang.core.Value>>, Option<u64>, str)
+    fails { std.json.Bad, fang.core.Error } {
+    let root = std.json.Cursor.new(body)
+    let data = root.field("data")?
+    let code_root = resp_opt_text(root, "code")?.trim()
+    let code_data = resp_opt_text(data, "code")?.trim()
+    if code_root == "333333" || code_data == "333333"
+        || code_root == "333334" || code_data == "333334"
+    {
+        fail fang.core.Error.new(
+            .Unsupported,
+            "Snowflake session query is still in progress (code ${if !code_root.is_empty() { code_root } else { code_data }})",
+        )
+    }
+    let get_url_root = resp_opt_text(root, "getResultUrl")?
+    let get_url_data = resp_opt_text(data, "getResultUrl")?
+    if !get_url_root.is_empty() || !get_url_data.is_empty() {
+        fail fang.core.Error.new(
+            .Unsupported,
+            "Snowflake session response requires polling getResultUrl, which is not supported",
+        )
+    }
+    let fmt_raw = resp_opt_text(data, "queryResultFormat")?
+    let fmt = std.text.ascii_lower_str(fmt_raw.trim())
+    if !fmt.is_empty() && fmt != "json" {
+        fail fang.core.Error.new(
+            .Unsupported,
+            "Snowflake session result format '$fmt_raw' is not supported",
+        )
+    }
+    let rowset_b64 = resp_opt_text(data, "rowsetBase64")?
+    if !rowset_b64.is_empty() {
+        fail fang.core.Error.new(
+            .Unsupported,
+            "Snowflake session rowsetBase64 (Arrow) results are not supported",
+        )
+    }
+    match data.opt_field("chunks")? {
+        .Some(chunks) => {
+            match chunks.kind()? {
+                .Null => {
+                    chunks.as_null()?
+                },
+                .Array => {
+                    let n = resp_array_len(chunks)?
+                    if n > 0u64 {
+                        fail fang.core.Error.new(
+                            .Unsupported,
+                            "Snowflake session response contains $n unfetched result chunks",
+                        )
+                    }
+                },
+                _ => fail fang.core.Error.new(
+                    .Unsupported,
+                    "Snowflake session chunks field is not an empty array",
+                ),
+            }
+        },
+        .None => (),
+    }
+    let columns = match data.opt_field("rowtype")? {
+        .Some(rt) => resp_parse_columns(rt)?,
+        .None => Vec.new(),
+    }
+    let rows = match data.opt_field("rowset")? {
+        .Some(rs) => resp_parse_rows(rs, columns)?,
+        .None => Vec.new(),
+    }
+    let total = data.opt_u64("total")?
+    if total is .Some(expected) {
+        if rows.len() != expected {
+            fail fang.core.Error.new(
+                .Protocol,
+                "Snowflake session returned ${rows.len()} rows but total is $expected",
+            )
+        }
+    }
+    let handle = data.str_or("queryId", "")?
+    (columns, rows, total, handle)
+}
+
+priv fn sf_value_size(v: fang.core.Value) -> u64 {
+    match v {
+        .Null => 0u64,
+        .Bool(_) => 1u64,
+        .I64(_) => 8u64,
+        .F64(_) => 8u64,
+        .Decimal(s) => s.len(),
+        .Str(s) => s.len(),
+        .Bytes(b) => b.len(),
+        .Date(s) => s.len(),
+        .Timestamp(s) => s.len(),
+    }
+}
+
+priv fn sf_check_columns(
+    columns: Vec<fang.core.ColumnMeta>,
+    limits: fang.core.Limits,
+) -> () fails { fang.core.Error } {
+    if columns.len() > limits.max_columns {
+        fail fang.core.Error.new(.LimitExceeded, "result column count exceeds configured limit")
+    }
+}
+
+priv fn sf_check_rows(
+    rows: Vec<Vec<fang.core.Value>>,
+    limits: fang.core.Limits,
+) -> () fails { fang.core.Error } {
+    if rows.len() > limits.max_rows {
+        fail fang.core.Error.new(.LimitExceeded, "result row count exceeds configured limit")
+    }
+    for row in rows {
+        for v in row {
+            if sf_value_size(v) > limits.max_value_bytes {
+                fail fang.core.Error.new(.LimitExceeded, "result value bytes exceed configured limit")
+            }
+        }
+    }
+}
+
+/// Decode one SQL API v2 ResultSet response.
+/// Returns the result built from the initial data, the partition count, and
+/// the declared `numRows` (if present in `resultSetMetaData`).
+priv fn sf_decode_sql_result(
+    body: [u8],
+    limits: fang.core.Limits,
+) -> (QueryResult, u64, Option<u64>) fails { fang.core.Error } {
+    let parsed = try {
+        resp_parse_sql_meta(body)?
+    } catch {
+        std.json.Bad { .. } => fail fang.core.Error.new(.Protocol, "invalid JSON in SQL API response"),
+    }
+    let (columns, num_rows, partition_count, handle) = parsed
+    sf_check_columns(columns, limits)?
+    let raw_rows = try {
+        resp_parse_sql_rows_raw(body, columns)?
+    } catch {
+        std.json.Bad { .. } => fail fang.core.Error.new(.Protocol, "invalid JSON in SQL API result data"),
+    }
+    sf_check_rows(raw_rows, limits)?
+    let total = match num_rows {
+        .Some(n) => n,
+        .None => raw_rows.len(),
+    }
+    let result = QueryResult {
+        statement_handle: handle,
+        columns,
+        rows: raw_rows,
+        total_rows: total,
+    }
+    (result, partition_count, num_rows)
+}
+
+/// Decode rows for one additional SQL API v2 partition page.
+priv fn sf_decode_sql_partition_rows(
+    body: [u8],
+    columns: Vec<fang.core.ColumnMeta>,
+    limits: fang.core.Limits,
+) -> Vec<Vec<fang.core.Value>> fails { fang.core.Error } {
+    let raw_rows = try {
+        resp_parse_sql_rows_raw(body, columns)?
+    } catch {
+        std.json.Bad { .. } => fail fang.core.Error.new(.Protocol, "invalid JSON in SQL API partition"),
+    }
+    sf_check_rows(raw_rows, limits)?
+    raw_rows
+}
+
+/// Decode one successful internal Session/Query response.
+priv fn sf_decode_session_result(
+    body: [u8],
+    limits: fang.core.Limits,
+) -> QueryResult fails { fang.core.Error } {
+    let parsed = try {
+        resp_parse_session_raw(body)?
+    } catch {
+        std.json.Bad { .. } => fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake session response"),
+        e => fail e,
+    }
+    let (columns, rows, total_opt, handle) = parsed
+    sf_check_columns(columns, limits)?
+    sf_check_rows(rows, limits)?
+    let total = match total_opt {
+        .Some(n) => n,
+        .None => rows.len(),
+    }
+    QueryResult {
+        statement_handle: handle,
+        columns,
+        rows,
+        total_rows: total,
+    }
+}
+
+/// Extract a top-level string field, returning "" on absent/invalid JSON.
+priv fn resp_try_str_field(c: std.json.Cursor, key: str) -> str {
+    c.str_or(key, "") ?? ""
+}
+
+priv fn resp_try_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Extract `(code, sqlState, message)` from either Snowflake error envelope.
+priv fn resp_error_info(body: [u8]) -> (str, str, str) {
+    let root = std.json.Cursor.new(body)
+    let code0 = resp_try_str_field(root, "code")
+    let state0 = resp_try_str_field(root, "sqlState")
+    let msg0 = resp_try_str_field(root, "message")
+    let mut_code = code0
+    let mut_state = state0
+    let mut_msg = msg0
+    if resp_try_opt_field(root, "data") is Some(data) {
+        let code_inner = resp_try_str_field(data, "errorCode")
+        if !code_inner.is_empty() {
+            mut_code = code_inner
+        }
+        let state_inner = resp_try_str_field(data, "sqlState")
+        if !state_inner.is_empty() {
+            mut_state = state_inner
+        }
+        let msg_inner = resp_try_str_field(data, "message")
+        if !msg_inner.is_empty() {
+            mut_msg = msg_inner
+        }
+    }
+    if mut_msg.is_empty() {
+        let raw = std.text.from_utf8_slice(body) ?? ""
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            mut_msg = fang.core.redact(trimmed)
+        }
+    }
+    (mut_code.clone(), mut_state.clone(), mut_msg.clone())
+}
+
+/// Bound a diagnostic message after all secret scrubbing/redaction has run.
+priv fn resp_truncate_message(text: str) -> str {
+    let cut = std.num.min(text.len(), 512u64)
+    let boundary = text.floor_char_boundary(cut)
+    text[0..boundary].clone()
+}
+
+/// Extract `success` from a Snowflake envelope; `None` when absent or invalid.
+priv fn sf_session_success(body: [u8]) -> Option<bool> {
+    let root = std.json.Cursor.new(body)
+    try {
+        root.opt_bool("success")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Extract `statementHandle` from an async SQL API response.
+priv fn sf_extract_statement_handle(body: [u8]) -> str {
+    let root = std.json.Cursor.new(body)
+    resp_try_str_field(root, "statementHandle")
+}
+
+/// Extract `(token, masterToken)` from a successful Session login response.
+priv fn sf_parse_login_tokens(body: [u8]) -> (str, str) fails { fang.core.Error } {
+    let root = std.json.Cursor.new(body)
+    let data = try {
+        root.field("data")?
+    } catch {
+        std.json.Bad { .. } => fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake login response"),
+    }
+    let token = try {
+        data.str_or("token", "")?
+    } catch {
+        std.json.Bad { .. } => fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake login response"),
+    }
+    let master = try {
+        data.str_or("masterToken", "")?
+    } catch {
+        std.json.Bad { .. } => fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake login response"),
+    }
+    if token.is_empty() {
+        fail fang.core.Error.new(.Protocol, "Snowflake login response is missing session token")
+    }
+    let master_final = if master.is_empty() { token.clone() } else { master }
+    (token, master_final)
+}
+
+/// Scrub an extra bearer/session secret from an existing core error.
+priv fn sf_scrub_error_secret(e: fang.core.Error, secret: str) -> fang.core.Error {
+    let msg = fang.core.redact(sf_scrub_secret(e.message, secret))
+    fang.core.Error {
+        kind: e.kind,
+        code: e.code,
+        sql_state: e.sql_state.clone(),
+        message: msg,
+        retryable: e.retryable,
+    }
+}
+
+/// Map an HTTP error response to a redacted core error.
+priv fn sf_parse_http_error(status: u16, body: [u8], auth: Auth) -> fang.core.Error {
+    let (code, sql_state, msg_raw) = resp_error_info(body)
+    let msg0 = if msg_raw.is_empty() {
+        "Snowflake request failed with HTTP status $status"
+    } else {
+        msg_raw
+    }
+    let msg = resp_truncate_message(fang.core.redact(sf_scrub_auth(auth, msg0)))
+    let kind: fang.core.ErrorKind = if status == 401u16 || status == 403u16 {
+        .Auth
+    } else if status == 422u16 {
+        .Query
+    } else if status == 429u16 || status >= 500u16 {
+        .Transient
+    } else if status == 408u16 {
+        .Timeout
+    } else if status == 404u16 {
+        .Routing
+    } else if status == 400u16 {
+        .InvalidConfig
+    } else {
+        .Protocol
+    }
+    fang.core.Error.with_sql(kind, resp_code_i32(code), sql_state, msg)
+}
+
+/// Map an HTTP or JSON login failure to an auth error.
+priv fn sf_parse_login_error(status: u16, body: [u8], auth: Auth) -> fang.core.Error {
+    let (code, sql_state, msg_raw) = resp_error_info(body)
+    let msg0 = if msg_raw.is_empty() {
+        "Snowflake login failed with HTTP status $status"
+    } else {
+        msg_raw
+    }
+    let msg = resp_truncate_message(fang.core.redact(sf_scrub_auth(auth, msg0)))
+    let kind: fang.core.ErrorKind = if status == 429u16 || status >= 500u16 {
+        .Transient
+    } else {
+        .Auth
+    }
+    fang.core.Error.with_sql(kind, resp_code_i32(code), sql_state, msg)
+}
+
+/// Map a Session/Query failure envelope (and HTTP status) to a redacted error.
+priv fn sf_parse_session_error(
+    status: u16,
+    body: [u8],
+    auth: Auth,
+    session_token: str,
+) -> fang.core.Error {
+    let (code, sql_state, msg_raw) = resp_error_info(body)
+    let msg0 = if msg_raw.is_empty() {
+        "Snowflake session query failed with HTTP status $status"
+    } else {
+        msg_raw
+    }
+    let cleaned = sf_scrub_secret(sf_scrub_auth(auth, msg0), session_token)
+    let msg = resp_truncate_message(fang.core.redact(cleaned))
+    let code_i = resp_code_i32(code)
+    let kind: fang.core.ErrorKind = if status == 429u16 || status >= 500u16 {
+        .Transient
+    } else if status == 401u16 || status == 403u16 || code.starts_with("39") {
+        .Auth
+    } else {
+        .Query
+    }
+    fang.core.Error.with_sql(kind, code_i, sql_state, msg)
+}

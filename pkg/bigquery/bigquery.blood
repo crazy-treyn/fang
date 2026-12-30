@@ -1,0 +1,1819 @@
+/// Pure-Blood Google BigQuery REST v2 JSON + OAuth2/RS256 JWT driver.
+///
+/// Authentication modes are a service-account RS256 JWT exchanged at the
+/// OAuth2 token endpoint (with a cached Bearer token), a pre-acquired Bearer
+/// token, or anonymous access restricted to an explicit loopback HTTP
+/// emulator endpoint. No private key, token or assertion is ever placed in a
+/// diagnostic or URL.
+namespace fang.bigquery
+
+/// Default OAuth scope for BigQuery REST v2.
+pub const DEFAULT_SCOPE: str = "https://www.googleapis.com/auth/bigquery"
+
+/// Default Google OAuth2 token endpoint.
+pub const DEFAULT_TOKEN_URI: str = "https://oauth2.googleapis.com/token"
+
+/// Default BigQuery REST v2 base URL.
+pub const DEFAULT_ENDPOINT: str = "https://bigquery.googleapis.com"
+
+/// Default lifetime of a service-account JWT assertion.
+pub const JWT_LIFETIME_SECONDS: u64 = 3_600
+
+/// Maximum explicit CA PEM bundle size accepted by fang.tls (4 MiB).
+pub const MAX_CA_PEM_BYTES: u64 = 4_194_304
+
+/// Upper bound on OAuth `expires_in` seconds accepted from token responses.
+pub const MAX_TOKEN_LIFETIME_SECONDS: u64 = 86_400
+
+/// Authentication mode for a BigQuery client.
+///
+/// `ServiceAccountJwt` signs an RS256 JWT assertion and exchanges it for a
+/// cached OAuth2 access token. `BearerToken` uses a pre-acquired token.
+/// `EmulatorAnonymous` is only accepted for loopback plaintext HTTP when
+/// `Config.allow_insecure_loopback_http` is also set.
+@derive(Eq)
+pub enum Auth {
+    ServiceAccountJwt {
+        client_email: str
+        private_key_pem: str
+        scope: str = DEFAULT_SCOPE
+        token_uri: str = DEFAULT_TOKEN_URI
+    }
+    BearerToken { token: str }
+    EmulatorAnonymous
+}
+
+/// Client configuration.
+@derive(Eq)
+pub struct Config {
+    pub project_id: str
+    pub default_dataset: str = ""
+    pub location: str = ""
+    pub auth: Auth
+    pub endpoint: str = DEFAULT_ENDPOINT
+    pub ca_pem: str = ""
+    pub allow_insecure_loopback_http: bool = false
+    pub limits: fang.core.Limits = fang.core.Limits {}
+}
+
+/// Per-query request options.
+@derive(Eq, Show)
+pub struct QueryOptions {
+    pub use_legacy_sql: bool = false
+    /// Requested page size. Zero omits `maxResults`.
+    pub max_results: u64 = 0
+    /// Server-side wait timeout in milliseconds. Zero omits `timeoutMs`.
+    pub timeout_ms: u64 = 0
+    /// Overrides `Config.location` when non-empty.
+    pub location: str = ""
+    /// Overrides `Config.default_dataset` when non-empty.
+    pub default_dataset: str = ""
+}
+
+/// Decoded query result.
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub job_id: str
+    pub columns: Vec<fang.core.ColumnMeta>
+    pub rows: Vec<Vec<fang.core.Value>>
+    pub total_rows: u64
+    pub num_dml_affected_rows: Option<i64>
+    pub cache_hit: bool
+}
+
+/// Table metadata returned by [[Client.get_table_meta]].
+@derive(Eq, Show)
+pub struct TableMeta {
+    pub table_type: str
+    pub last_modified_time: str
+    pub etag: str
+    pub num_rows: u64
+    pub num_bytes: u64
+    pub has_streaming_buffer: bool
+    pub columns: Vec<fang.core.ColumnMeta>
+}
+
+/// Job status returned by [[Client.get_job_status]].
+@derive(Eq, Show)
+pub struct JobStatus {
+    pub job_id: str
+    pub job_type: str
+    pub state: str
+    pub job_complete: bool
+    pub has_error: bool
+    pub error_message: str
+    pub num_dml_affected_rows: Option<i64>
+}
+
+/// A configured BigQuery client with a cached OAuth2 access token.
+pub struct Client {
+    priv project_id: str
+    priv default_dataset: str
+    priv location: str
+    priv auth: Auth
+    priv endpoint: str
+    priv ca_pem: str
+    priv allow_insecure_loopback_http: bool
+    priv limits: fang.core.Limits
+    priv access_token: str
+    priv access_token_valid_until_ns: u64
+    priv request_counter: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct UrlInfo {
+    https: bool
+    loopback: bool
+}
+
+priv struct JwtParams {
+    client_email: str
+    private_key_pem: str
+    scope: str
+    token_uri: str
+}
+
+priv struct ParsedPage {
+    columns: Vec<fang.core.ColumnMeta>
+    rows: Vec<Vec<fang.core.Value>>
+    total_rows: Option<u64>
+    num_dml_affected_rows: Option<i64>
+    job_id: str
+    location: str
+    page_token: str
+    job_complete: bool
+    cache_hit: bool
+}
+
+priv fn ascii_slice(src: [u8], a: u64, b: u64) -> str {
+    if a > b || b > src.len() {
+        return ""
+    }
+    std.text.from_utf8_slice(src[a..b]) ?? ""
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ieq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        if lower_byte(ab[i]) != lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_port_digits(raw: [u8], a: u64, b: u64) fails { fang.core.Error } {
+    if a >= b {
+        fail fang.core.Error.new(.InvalidConfig, "URL port is empty")
+    }
+    let port: u64 = 0
+    let i = a
+    while i < b {
+        let c = raw[i]
+        if c < '0' || c > '9' {
+            fail fang.core.Error.new(.InvalidConfig, "URL port is not numeric")
+        }
+        if port > 6_553u64 {
+            fail fang.core.Error.new(.InvalidConfig, "URL port is out of range")
+        }
+        port = port * 10u64 + (c - '0').to_u64()
+        if port > 65_535u64 || port == 0u64 {
+            fail fang.core.Error.new(.InvalidConfig, "URL port is out of range")
+        }
+        i += 1u64
+    }
+}
+
+priv fn parse_url_info(url: str) -> UrlInfo fails { fang.core.Error } {
+    let raw = std.bytes.of_str(url)
+    if raw.len() == 0u64 || raw.len() > 8_192u64 {
+        fail fang.core.Error.new(.InvalidConfig, "URL must be 1..=8192 bytes")
+    }
+    for b in raw {
+        if b <= 32u8 || b >= 127u8 {
+            fail fang.core.Error.new(.InvalidConfig, "URL must be printable ASCII without spaces")
+        }
+    }
+    let https = false
+    let scheme_len: u64 = 0
+    if url.starts_with("https://") {
+        https = true
+        scheme_len = 8u64
+    } else if url.starts_with("http://") {
+        https = false
+        scheme_len = 7u64
+    } else {
+        fail fang.core.Error.new(.InvalidConfig, "URL must start with https:// or http://")
+    }
+    if scheme_len >= raw.len() {
+        fail fang.core.Error.new(.InvalidConfig, "URL is missing a host")
+    }
+    let auth_end = raw.len()
+    let i = scheme_len
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+        i += 1u64
+    }
+    if auth_end == scheme_len {
+        fail fang.core.Error.new(.InvalidConfig, "URL is missing a host")
+    }
+    for k in scheme_len..auth_end {
+        if raw[k] == '@' {
+            fail fang.core.Error.new(.InvalidConfig, "URL userinfo is not allowed")
+        }
+    }
+    let host = ""
+    let loopback = false
+    if raw[scheme_len] == '[' {
+        let close: u64 = 0
+        let found = false
+        let k = scheme_len + 1u64
+        while k < auth_end {
+            if raw[k] == ']' {
+                close = k
+                found = true
+                break
+            }
+            k += 1u64
+        }
+        if !found {
+            fail fang.core.Error.new(.InvalidConfig, "invalid IPv6 host in URL")
+        }
+        host = ascii_slice(raw, scheme_len + 1u64, close)
+        if close + 1u64 < auth_end {
+            if raw[close + 1u64] != ':' {
+                fail fang.core.Error.new(.InvalidConfig, "invalid authority after IPv6 host")
+            }
+            valid_port_digits(raw, close + 2u64, auth_end)?
+        }
+        loopback = host == "::1"
+    } else {
+        let colon: Option<u64> = .None
+        let k = scheme_len
+        while k < auth_end {
+            if raw[k] == ':' {
+                if colon is .Some(_) {
+                    fail fang.core.Error.new(.InvalidConfig, "IPv6 host must be bracketed in URL")
+                }
+                colon = .Some(k)
+            }
+            k += 1u64
+        }
+        if colon is .Some(at) {
+            host = ascii_slice(raw, scheme_len, at)
+            valid_port_digits(raw, at + 1u64, auth_end)?
+        } else {
+            host = ascii_slice(raw, scheme_len, auth_end)
+        }
+        loopback = ieq(host, "127.0.0.1") || ieq(host, "localhost")
+    }
+    if host.is_empty() {
+        fail fang.core.Error.new(.InvalidConfig, "URL is missing a host")
+    }
+    for k in auth_end..raw.len() {
+        let b = raw[k]
+        if b == '?' || b == '#' {
+            fail fang.core.Error.new(.InvalidConfig, "URL must not contain a query or fragment")
+        }
+    }
+    UrlInfo { https, loopback }
+}
+
+priv fn validate_service_url(url: str, allow_insecure_loopback_http: bool, label: str) fails { fang.core.Error } {
+    let info = parse_url_info(url)?
+    if !info.https {
+        if !allow_insecure_loopback_http {
+            fail fang.core.Error.new(.InvalidConfig, "$label must use https")
+        }
+        if !info.loopback {
+            fail fang.core.Error.new(.InvalidConfig, "$label may use plaintext http only for loopback hosts")
+        }
+    }
+}
+
+priv fn normalize_endpoint(endpoint: str, allow_insecure_loopback_http: bool) -> str fails { fang.core.Error } {
+    let info = parse_url_info(endpoint)?
+    if !info.https {
+        if !allow_insecure_loopback_http {
+            fail fang.core.Error.new(.InvalidConfig, "endpoint must use https unless allow_insecure_loopback_http is enabled")
+        }
+        if !info.loopback {
+            fail fang.core.Error.new(.InvalidConfig, "plaintext HTTP endpoint is only allowed for loopback hosts")
+        }
+    }
+    let out = endpoint.clone()
+    while out.len() > 0u64 && out.ends_with("/") && !out.ends_with("://") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    out
+}
+
+priv fn validate_component(name: str, label: str, max_len: u64) fails { fang.core.Error } {
+    if name.len() == 0u64 || name.len() > max_len {
+        fail fang.core.Error.new(.InvalidConfig, "$label must be 1..=$max_len bytes")
+    }
+    if name == "." || name == ".." {
+        fail fang.core.Error.new(.InvalidConfig, "$label must not be a dot segment")
+    }
+    for b in std.bytes.of_str(name) {
+        if b <= 32u8 || b >= 127u8 || b == '/' || b == '?' || b == '#' || b == '\\' || b == '%' {
+            fail fang.core.Error.new(.InvalidConfig, "$label contains an invalid character")
+        }
+    }
+}
+
+priv fn auth_clone(auth: Auth) -> Auth {
+    match auth {
+        .ServiceAccountJwt { client_email, private_key_pem, scope, token_uri } => .ServiceAccountJwt {
+            client_email: client_email.clone(),
+            private_key_pem: private_key_pem.clone(),
+            scope: scope.clone(),
+            token_uri: token_uri.clone(),
+        },
+        .BearerToken { token } => .BearerToken { token: token.clone() },
+        .EmulatorAnonymous => .EmulatorAnonymous,
+    }
+}
+
+priv fn jwt_params(auth: Auth) -> Option<JwtParams> {
+    match auth {
+        .ServiceAccountJwt { client_email, private_key_pem, scope, token_uri } => .Some(JwtParams {
+            client_email: client_email.clone(),
+            private_key_pem: private_key_pem.clone(),
+            scope: scope.clone(),
+            token_uri: token_uri.clone(),
+        }),
+        _ => .None,
+    }
+}
+
+priv fn auth_secrets(auth: Auth, mut out: Vec<str>) {
+    match auth {
+        .ServiceAccountJwt { private_key_pem, .. } => {
+            if private_key_pem.len() >= 4u64 {
+                out.push(private_key_pem.clone())
+            }
+        },
+        .BearerToken { token } => {
+            if token.len() >= 4u64 {
+                out.push(token.clone())
+            }
+        },
+        .EmulatorAnonymous => (),
+    }
+}
+
+priv fn scrub(text: str, secrets: Vec<str>) -> str {
+    let out = fang.core.redact(text)
+    for s in secrets {
+        if s.len() >= 4u64 && out.contains(s) {
+            out = out.replace(s, fang.core.REDACTED)
+        }
+    }
+    out
+}
+
+priv fn client_error_extra(
+    c: Client,
+    kind: fang.core.ErrorKind,
+    code: i32,
+    message: str,
+    extra_secret: str,
+) -> fang.core.Error {
+    let secrets: Vec<str> = []
+    auth_secrets(c.auth, mut secrets)
+    if c.access_token.len() >= 4u64 {
+        secrets.push(c.access_token.clone())
+    }
+    if extra_secret.len() >= 4u64 {
+        secrets.push(extra_secret.clone())
+    }
+    fang.core.Error {
+        kind,
+        code,
+        sql_state: "",
+        message: scrub(message, secrets),
+        retryable: fang.core.ErrorKind.is_retryable(kind),
+    }
+}
+
+priv fn client_error(c: Client, kind: fang.core.ErrorKind, code: i32, message: str) -> fang.core.Error {
+    client_error_extra(c, kind, code, message, "")
+}
+
+/// Build a new validated BigQuery client.
+pub fn Client.new(config: Config) -> Client fails { fang.core.Error } {
+    fang.core.Limits.check(config.limits)?
+    validate_component(config.project_id, "project_id", 256u64)?
+    if config.default_dataset.len() > 0u64 {
+        validate_component(config.default_dataset, "default_dataset", 1_024u64)?
+    }
+    if config.location.len() > 0u64 {
+        validate_component(config.location, "location", 128u64)?
+    }
+    if config.ca_pem.len() > MAX_CA_PEM_BYTES {
+        fail fang.core.Error.new(.InvalidConfig, "ca_pem exceeds 4 MiB")
+    }
+    let endpoint = normalize_endpoint(config.endpoint, config.allow_insecure_loopback_http)?
+    match config.auth {
+        .EmulatorAnonymous => {
+            let info = parse_url_info(endpoint)?
+            if info.https || !info.loopback || !config.allow_insecure_loopback_http {
+                fail fang.core.Error.new(
+                    .InvalidConfig,
+                    "EmulatorAnonymous requires a loopback http endpoint with allow_insecure_loopback_http true",
+                )
+            }
+        },
+        .ServiceAccountJwt { token_uri, .. } => {
+            validate_service_url(token_uri, config.allow_insecure_loopback_http, "token_uri")?
+        },
+        .BearerToken { token } => {
+            if token.len() == 0u64 {
+                fail fang.core.Error.new(.InvalidConfig, "BearerToken token must not be empty")
+            }
+            for b in std.bytes.of_str(token) {
+                if b <= 32u8 || b >= 127u8 {
+                    fail fang.core.Error.new(.InvalidConfig, "BearerToken token must be printable ASCII")
+                }
+            }
+        },
+    }
+    Client {
+        project_id: config.project_id.clone(),
+        default_dataset: config.default_dataset.clone(),
+        location: config.location.clone(),
+        auth: auth_clone(config.auth),
+        endpoint,
+        ca_pem: config.ca_pem.clone(),
+        allow_insecure_loopback_http: config.allow_insecure_loopback_http,
+        limits: config.limits,
+        access_token: "",
+        access_token_valid_until_ns: 0u64,
+        request_counter: 0u64,
+    }
+}
+
+priv fn map_tls_kind(kind: fang.tls.ErrorKind) -> fang.core.ErrorKind {
+    match kind {
+        .Invalid => .InvalidConfig,
+        .LimitExceeded => .LimitExceeded,
+        .Timeout => .Timeout,
+        .Tls => .Tls,
+        .Dns => .Connect,
+        .Connect => .Connect,
+        .Protocol => .Protocol,
+        .Closed => .Connect,
+        .Io => .Connect,
+        .Crypto => .Auth,
+    }
+}
+
+priv fn map_tls_error(e: fang.tls.Error) -> fang.core.Error {
+    let kind = map_tls_kind(e.kind)
+    if kind is .LimitExceeded {
+        return fang.core.Error.new(.LimitExceeded, "HTTP response exceeds configured limit")
+    }
+    fang.core.Error.new(kind, "transport error: ${e.message}")
+}
+
+priv fn raw_http(
+    c: Client,
+    method: fang.tls.Method,
+    url: str,
+    move headers: Vec<fang.tls.HttpHeader>,
+    body: str,
+) -> fang.tls.HttpResponse
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let ca = std.bytes.of_str(c.ca_pem)
+    let req = fang.tls.HttpRequest {
+        method,
+        url: url.clone(),
+        headers,
+        body: std.bytes.of_str(body),
+        connect_timeout_ms: c.limits.connect_timeout_ms,
+        io_timeout_ms: c.limits.io_timeout_ms,
+        max_response_bytes: c.limits.max_response_bytes,
+        allow_insecure_loopback_http: c.allow_insecure_loopback_http,
+    }
+    let resp = try {
+        fang.tls.https_request(req, ca.view_of())?
+    } catch {
+        e => fail map_tls_error(e),
+    }
+    if resp.body.len() > c.limits.max_response_bytes {
+        fail fang.core.Error.new(.LimitExceeded, "HTTP response exceeds configured limit")
+    }
+    resp
+}
+
+priv fn url_encode(s: str) -> str {
+    let hex = std.bytes.of_str("0123456789ABCDEF")
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for b in std.bytes.of_str(s) {
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn base64url_encode(data: [u8]) -> str {
+    let alpha = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    let out = std.bytes.Bytes.with_capacity((data.len() * 4u64) / 3u64 + 4u64)
+    let i: u64 = 0
+    while i + 3u64 <= data.len() {
+        let b0 = data[i].to_u64()
+        let b1 = data[i + 1u64].to_u64()
+        let b2 = data[i + 2u64].to_u64()
+        out.push_byte(alpha[(b0 >> 2u64)])
+        out.push_byte(alpha[((b0 & 3u64) << 4u64) | (b1 >> 4u64)])
+        out.push_byte(alpha[((b1 & 15u64) << 2u64) | (b2 >> 6u64)])
+        out.push_byte(alpha[b2 & 63u64])
+        i += 3u64
+    }
+    let rem = data.len() - i
+    if rem == 1u64 {
+        let b0 = data[i].to_u64()
+        out.push_byte(alpha[b0 >> 2u64])
+        out.push_byte(alpha[(b0 & 3u64) << 4u64])
+    } else if rem == 2u64 {
+        let b0 = data[i].to_u64()
+        let b1 = data[i + 1u64].to_u64()
+        out.push_byte(alpha[b0 >> 2u64])
+        out.push_byte(alpha[((b0 & 3u64) << 4u64) | (b1 >> 4u64)])
+        out.push_byte(alpha[(b1 & 15u64) << 2u64])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn b64_val(b: u8, url: bool) -> Option<u64> {
+    if b >= 'A' && b <= 'Z' {
+        return .Some((b - 'A').to_u64())
+    }
+    if b >= 'a' && b <= 'z' {
+        return .Some((b - 'a').to_u64() + 26u64)
+    }
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64() + 52u64)
+    }
+    if url {
+        if b == '-' { return .Some(62u64) }
+        if b == '_' { return .Some(63u64) }
+    } else {
+        if b == '+' { return .Some(62u64) }
+        if b == '/' { return .Some(63u64) }
+    }
+    .None
+}
+
+priv fn base64_decode(data: [u8], url: bool) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity((data.len() * 3u64) / 4u64 + 3u64)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if b == '=' {
+            break
+        }
+        let v = match b64_val(b, url) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        acc = ((acc << 6u64) | v) & 0xFFFF_FFFFu64
+        bits += 6u64
+        if bits >= 8u64 {
+            bits -= 8u64
+            out.push_byte(((acc >> bits) & 0xFFu64).to_u8())
+        }
+        i += 1u64
+    }
+    if bits >= 6u64 {
+        return .None
+    }
+    .Some(out.into_vec())
+}
+
+priv fn base64url_decode(data: str) -> Option<Vec<u8>> {
+    base64_decode(std.bytes.of_str(data), true)
+}
+
+priv fn json_quoted(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+    out.to_str() ?? ""
+}
+
+priv fn value_str(v: view std.json.Value, key: str) -> str {
+    let ev = v.get_view(key)
+    if ev is .Some(r) {
+        if r.as_str() is .Some(s) {
+            return s
+        }
+        if r.is_null() {
+            return ""
+        }
+        return std.json.Value.encode(r)
+    }
+    ""
+}
+
+priv fn value_opt_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let ev = v.get_view(key)
+    if ev is .Some(r) {
+        if r.as_u64() is .Some(n) {
+            return .Some(n)
+        }
+        if r.as_str() is .Some(s) {
+            let parsed = try { std.num.parse_u64(s)? } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn value_opt_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    let ev = v.get_view(key)
+    if ev is .Some(r) {
+        if r.as_i64() is .Some(n) {
+            return .Some(n)
+        }
+        if r.as_str() is .Some(s) {
+            let parsed = try { std.num.parse_i64(s)? } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn value_u64_or(v: view std.json.Value, key: str, fallback: u64) -> u64 {
+    match value_opt_u64(v, key) {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn value_bool_or(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    let ev = v.get_view(key)
+    if ev is .Some(r) {
+        if r.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+/// Build a compact UUIDv4-shaped idempotency id unique per process/query.
+@overflow(wrap)
+priv fn bq_make_uuid(counter: u64) -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns.to_u64()
+    let mono = std.sys.Clock.now()
+    let a = std.sync.next_unique_id()
+    let seed = a ^ (counter * 0x9E3779B97F4A7C15u64) ^ wall ^ (mono * 0xD1B54A32D192ED03u64)
+    let x = seed + 0x9E3779B97F4A7C15u64
+    let y = (x ^ (x >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z = (y ^ (y >> 27u64)) * 0x94D049BB133111EBu64
+    let hi = z ^ (z >> 31u64)
+    let lo = (hi * 0x2545F4914F6CDD1Du64) ^ (counter << 17u64) ^ mono
+    let raw_buf = std.bytes.Bytes.with_capacity(16u64)
+    for shift in [56u64, 48u64, 40u64, 32u64, 24u64, 16u64, 8u64, 0u64] {
+        raw_buf.push_byte((hi >> shift).to_u8())
+    }
+    for shift in [56u64, 48u64, 40u64, 32u64, 24u64, 16u64, 8u64, 0u64] {
+        raw_buf.push_byte((lo >> shift).to_u8())
+    }
+    let raw = raw_buf.into_vec()
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        let v = raw[i]
+        if i == 6u64 {
+            v = (v & 0x0Fu8) | 0x40u8
+        } else if i == 8u64 {
+            v = (v & 0x3Fu8) | 0x80u8
+        }
+        out.push_byte(std.enc.hex_digit_lower(v.to_u64() >> 4u64))
+        out.push_byte(std.enc.hex_digit_lower(v.to_u64() & 0x0Fu64))
+    }
+    out.into_str() ?? ""
+}
+
+priv fn parse_fields(fields: view std.json.Value, limits: fang.core.Limits) -> Vec<fang.core.ColumnMeta> fails { fang.core.Error } {
+    let cols: Vec<fang.core.ColumnMeta> = []
+    if !fields.is_array() {
+        fail fang.core.Error.new(.Protocol, "BigQuery schema.fields is not an array")
+    }
+    let n = fields.len()
+    if n > limits.max_columns {
+        fail fang.core.Error.new(.LimitExceeded, "result columns exceed max_columns")
+    }
+    let i: u64 = 0
+    while i < n {
+        let fv = match fields.at_view(i) {
+            .Some(v) => v,
+            .None => fail fang.core.Error.new(.Protocol, "BigQuery schema field is missing"),
+        }
+        let name = value_str(fv, "name")
+        let type_name = value_str(fv, "type")
+        let type_upper = type_name.upper()
+        let mode = value_str(fv, "mode")
+        let mode_upper = mode.upper()
+        if mode_upper == "REPEATED" || type_upper == "RECORD" || type_upper == "STRUCT" {
+            fail fang.core.Error.new(
+                .Unsupported,
+                "BigQuery REPEATED and RECORD/STRUCT columns are not supported",
+            )
+        }
+        let nullable = !(mode_upper == "REQUIRED")
+        let precision = std.num.min(value_u64_or(fv, "precision", 0u64), 255u64).to_u8()
+        let scale = std.num.min(value_u64_or(fv, "scale", 0u64), 255u64).to_u8()
+        cols.push(fang.core.ColumnMeta {
+            name,
+            type_name: type_upper,
+            nullable,
+            precision,
+            scale,
+        })
+        i += 1u64
+    }
+    cols
+}
+
+priv fn parse_columns(schema: view std.json.Value, limits: fang.core.Limits) -> Vec<fang.core.ColumnMeta> fails { fang.core.Error } {
+    let fields = schema.get_view("fields")
+    if fields is .Some(f) {
+        return parse_fields(f, limits)?
+    }
+    []
+}
+
+@derive(Copy, Eq)
+priv struct BqEpoch {
+    secs: i64
+    nanos: u32
+}
+
+/// Parse a Unix epoch seconds value in decimal or scientific notation into
+/// floor seconds plus fractional nanoseconds.
+priv fn bq_parse_epoch(text: str) -> Option<BqEpoch> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        return .None
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let i: u64 = 0
+    let neg = false
+    if raw[i] == '-' || raw[i] == '+' {
+        neg = raw[i] == '-'
+        i += 1u64
+    }
+    let digits = std.bytes.Bytes.with_capacity(raw.len())
+    let int_count: u64 = 0
+    let saw_dot = false
+    let saw_digit = false
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '.' {
+            if saw_dot {
+                return .None
+            }
+            saw_dot = true
+            int_count = digits.len()
+            i += 1u64
+            continue
+        }
+        if b == 'e' || b == 'E' {
+            break
+        }
+        if b < '0' || b > '9' {
+            return .None
+        }
+        digits.push_byte(b)
+        saw_digit = true
+        i += 1u64
+    }
+    if !saw_digit {
+        return .None
+    }
+    if !saw_dot {
+        int_count = digits.len()
+    }
+    let exp: i64 = 0
+    if i < raw.len() {
+        if raw[i] != 'e' && raw[i] != 'E' {
+            return .None
+        }
+        i += 1u64
+        if i >= raw.len() {
+            return .None
+        }
+        let exp_neg = false
+        if raw[i] == '+' || raw[i] == '-' {
+            exp_neg = raw[i] == '-'
+            i += 1u64
+        }
+        if i >= raw.len() {
+            return .None
+        }
+        let exp_mag: i64 = 0
+        while i < raw.len() {
+            let b = raw[i]
+            if b < '0' || b > '9' {
+                return .None
+            }
+            if exp_mag > 1_000i64 {
+                return .None
+            }
+            exp_mag = exp_mag * 10i64 + (b - '0').to_i64()
+            i += 1u64
+        }
+        if exp_neg {
+            exp = -exp_mag
+        } else {
+            exp = exp_mag
+        }
+    }
+    let frac_len = if saw_dot { digits.len() - int_count } else { 0u64 }
+    let scale = exp - frac_len.to_i64()
+    let int_digits = digits.len().to_i64() + scale
+    if int_digits > 18i64 {
+        return .None
+    }
+    let out_int: i64 = 0
+    if int_digits > 0i64 {
+        let pos: i64 = 0
+        while pos < int_digits {
+            let digit: i64 = if pos < digits.len().to_i64() {
+                (digits.byte(pos.to_u64()) - '0').to_i64()
+            } else {
+                0i64
+            }
+            if out_int > (9_223_372_036_854_775_807i64 - digit) / 10i64 {
+                return .None
+            }
+            out_int = out_int * 10i64 + digit
+            pos += 1i64
+        }
+    }
+    let nanos: u64 = 0
+    let k: i64 = 0
+    while k < 9i64 {
+        let idx = int_digits + k
+        let digit: u64 = if idx < 0i64 {
+            0u64
+        } else if idx < digits.len().to_i64() {
+            (digits.byte(idx.to_u64()) - '0').to_u64()
+        } else {
+            0u64
+        }
+        nanos = nanos * 10u64 + digit
+        k += 1i64
+    }
+    let secs: i64 = out_int
+    let nanos32 = nanos.to_u32()
+    if neg {
+        if nanos32 > 0u32 {
+            if secs == 9_223_372_036_854_775_807i64 {
+                return .None
+            }
+            secs = -(secs + 1i64)
+            nanos32 = 1_000_000_000u32 - nanos32
+        } else {
+            secs = -secs
+        }
+    }
+    .Some(BqEpoch { secs, nanos: nanos32 })
+}
+
+/// Format parsed epoch seconds as canonical ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SS[.frac]Z`).
+priv fn bq_format_epoch(epoch: BqEpoch) -> Option<str> {
+    let secs = epoch.secs
+    if secs < -900_000_000_000i64 || secs > 900_000_000_000i64 {
+        return .None
+    }
+    let day: i64 = 0
+    let sod: i64 = 0
+    if secs >= 0i64 {
+        day = secs / 86_400i64
+        sod = secs % 86_400i64
+    } else {
+        let pos = -secs
+        let d = (pos - 1i64) / 86_400i64 + 1i64
+        day = -d
+        sod = d * 86_400i64 - pos
+    }
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY {
+        return .None
+    }
+    let date_text = std.time.format_date(std.time.civil_from_days(day))
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    out.push_str(date_text)
+    out.push_byte('T')
+    let hour = (sod / 3_600i64).to_u64()
+    let minute = ((sod % 3_600i64) / 60i64).to_u64()
+    let second = (sod % 60i64).to_u64()
+    if hour < 10u64 { out.push_byte('0') }
+    out.push_u64(hour)
+    out.push_byte(':')
+    if minute < 10u64 { out.push_byte('0') }
+    out.push_u64(minute)
+    out.push_byte(':')
+    if second < 10u64 { out.push_byte('0') }
+    out.push_u64(second)
+    if epoch.nanos > 0u32 {
+        let fb = std.bytes.Bytes.with_capacity(9u64)
+        for p in [100_000_000u32, 10_000_000u32, 1_000_000u32, 100_000u32,
+                  10_000u32, 1_000u32, 100u32, 10u32, 1u32] {
+            let digit = ((epoch.nanos / p) % 10u32).to_u8()
+            fb.push_byte('0' + digit)
+        }
+        let frac_str = fb.into_str() ?? ""
+        let end = frac_str.len()
+        while end > 0u64 && frac_str.byte(end - 1u64) == '0' {
+            end -= 1u64
+        }
+        if end > 0u64 {
+            out.push_byte('.')
+            out.push_str(frac_str[0..end])
+        }
+    }
+    out.push_byte('Z')
+    try {
+        Option.Some(out.into_str()?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+priv fn bq_looks_like_iso(text: str) -> bool {
+    let raw = std.bytes.of_str(text)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == ':' || b == 'T' || b == 't' {
+            return true
+        }
+        if b == '-' && i > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bq_normalize_timestamp(text: str, limits: fang.core.Limits) -> str fails { fang.core.Error } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    match bq_parse_epoch(trimmed) {
+        .Some(epoch) => {
+            let iso = match bq_format_epoch(epoch) {
+                .Some(s) => s,
+                .None => fail fang.core.Error.new(.Protocol, "TIMESTAMP value is out of range"),
+            }
+            if iso.len() > limits.max_value_bytes {
+                fail fang.core.Error.new(.LimitExceeded, "result value exceeds max_value_bytes")
+            }
+            iso
+        },
+        .None => {
+            if !bq_looks_like_iso(trimmed) {
+                fail fang.core.Error.new(.Protocol, "invalid TIMESTAMP value")
+            }
+            trimmed.clone()
+        },
+    }
+}
+
+priv fn decode_text_value(
+    text: str,
+    type_name: str,
+    limits: fang.core.Limits,
+) -> fang.core.Value fails { fang.core.Error } {
+    if text.len() > limits.max_value_bytes {
+        fail fang.core.Error.new(.LimitExceeded, "result value exceeds max_value_bytes")
+    }
+    if type_name == "INT64" || type_name == "INTEGER" || type_name == "INT" {
+        let n = std.num.parse_i64(text) ?? fail fang.core.Error.new(.Protocol, "invalid INT64 value")
+        return .I64(n)
+    }
+    if type_name == "FLOAT64" || type_name == "FLOAT" {
+        let n = std.num.parse_f64(text) ?? fail fang.core.Error.new(.Protocol, "invalid FLOAT64 value")
+        return .F64(n)
+    }
+    if type_name == "BOOL" || type_name == "BOOLEAN" {
+        if ieq(text, "true") { return .Bool(true) }
+        if ieq(text, "false") { return .Bool(false) }
+        fail fang.core.Error.new(.Protocol, "invalid BOOL value")
+    }
+    if type_name == "NUMERIC" || type_name == "BIGNUMERIC" || type_name == "DECIMAL" || type_name == "BIGDECIMAL" {
+        return .Decimal(text.clone())
+    }
+    if type_name == "STRING" || type_name == "JSON" || type_name == "GEOGRAPHY"
+        || type_name == "INTERVAL" || type_name == "RANGE" || type_name == "TIME" {
+        return .Str(text.clone())
+    }
+    if type_name == "DATE" {
+        return .Date(text.clone())
+    }
+    if type_name == "TIMESTAMP" {
+        return .Timestamp(bq_normalize_timestamp(text, limits)?)
+    }
+    if type_name == "DATETIME" {
+        return .Timestamp(text.clone())
+    }
+    if type_name == "BYTES" {
+        let decoded = match base64_decode(std.bytes.of_str(text), false) {
+            .Some(v) => v,
+            .None => fail fang.core.Error.new(.Protocol, "invalid base64 BYTES value"),
+        }
+        if decoded.len() > limits.max_value_bytes {
+            fail fang.core.Error.new(.LimitExceeded, "result value exceeds max_value_bytes")
+        }
+        return .Bytes(decoded)
+    }
+    .Str(text.clone())
+}
+
+priv fn decode_cell(v: view std.json.Value, col: fang.core.ColumnMeta, limits: fang.core.Limits) -> fang.core.Value fails { fang.core.Error } {
+    if v.is_null() {
+        return .Null
+    }
+    let type_name = col.type_name
+    if v.is_array() || v.is_object() {
+        fail fang.core.Error.new(
+            .Unsupported,
+            "BigQuery REPEATED/RECORD cell values are not supported",
+        )
+    }
+    let text = if v.as_str() is .Some(s) {
+        s
+    } else if v.is_bool() || v.is_number() {
+        std.json.Value.encode(v)
+    } else {
+        ""
+    }
+    decode_text_value(text, type_name, limits)?
+}
+
+priv fn parse_rows(
+    rows: view std.json.Value,
+    columns: Vec<fang.core.ColumnMeta>,
+    limits: fang.core.Limits,
+) -> Vec<Vec<fang.core.Value>> fails { fang.core.Error } {
+    let out: Vec<Vec<fang.core.Value>> = []
+    if !rows.is_array() {
+        fail fang.core.Error.new(.Protocol, "BigQuery rows is not an array")
+    }
+    let n = rows.len()
+    let i: u64 = 0
+    while i < n {
+        if out.len() >= limits.max_rows {
+            fail fang.core.Error.new(.LimitExceeded, "result rows exceed max_rows")
+        }
+        let rv = match rows.at_view(i) {
+            .Some(v) => v,
+            .None => fail fang.core.Error.new(.Protocol, "BigQuery row is missing"),
+        }
+        let f = match rv.get_view("f") {
+            .Some(v) => v,
+            .None => fail fang.core.Error.new(.Protocol, "BigQuery row is missing f"),
+        }
+        if !f.is_array() {
+            fail fang.core.Error.new(.Protocol, "BigQuery row.f is not an array")
+        }
+        if f.len() > columns.len() {
+            fail fang.core.Error.new(.Protocol, "BigQuery row has more fields than schema columns")
+        }
+        let row: Vec<fang.core.Value> = []
+        let c: u64 = 0
+        while c < columns.len() {
+            if c < f.len() {
+                let cell = match f.at_view(c) {
+                    .Some(v) => v,
+                    .None => fail fang.core.Error.new(.Protocol, "BigQuery cell is missing"),
+                }
+                let vv = cell.get_view("v")
+                if vv is .Some(v) {
+                    row.push(decode_cell(v, columns[c], limits)?)
+                } else {
+                    row.push(.Null)
+                }
+            } else {
+                row.push(.Null)
+            }
+            c += 1u64
+        }
+        out.push(row)
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_query_page(
+    body: [u8],
+    base_columns: Vec<fang.core.ColumnMeta>,
+    limits: fang.core.Limits,
+) -> ParsedPage fails { std.json.Bad, fang.core.Error } {
+    let root = std.json.Value.parse_bytes(body)?
+    let columns: Vec<fang.core.ColumnMeta> = if root.get_view("schema") is .Some(schema) {
+        parse_columns(schema, limits)?
+    } else {
+        base_columns.clone()
+    }
+    let rows: Vec<Vec<fang.core.Value>> = if root.get_view("rows") is .Some(rows_v) {
+        parse_rows(rows_v, columns, limits)?
+    } else {
+        []
+    }
+    let job_id = ""
+    let location = ""
+    if root.get_view("jobReference") is .Some(jr) {
+        job_id = value_str(jr, "jobId")
+        location = value_str(jr, "location")
+    }
+    let job_complete = value_bool_or(root, "jobComplete", true)
+    let cache_hit = value_bool_or(root, "cacheHit", false)
+    let page_token = value_str(root, "pageToken")
+    let total_rows = value_opt_u64(root, "totalRows")
+    let num_dml_affected_rows = value_opt_i64(root, "numDmlAffectedRows")
+    ParsedPage {
+        columns,
+        rows,
+        total_rows,
+        num_dml_affected_rows,
+        job_id,
+        location,
+        page_token,
+        job_complete,
+        cache_hit,
+    }
+}
+
+priv fn parse_bq_error_fields(body: [u8]) -> (i32, str, str) {
+    let root = std.json.Value.parse_bytes(body) ?? return (0i32, "", "")
+    let err = root.get_view("error")
+    if err is .Some(e) {
+        if e.is_object() {
+            let code = match value_opt_i64(e, "code") {
+                .Some(n) => n.to_i32(),
+                .None => 0i32,
+            }
+            let mut_msg = value_str(e, "message")
+            let mut_status = value_str(e, "status")
+            if mut_msg.is_empty() {
+                if e.get_view("errors") is .Some(errs) {
+                    if errs.is_array() && errs.len() > 0u64 {
+                        if errs.at_view(0u64) is .Some(first) {
+                            mut_msg = value_str(first, "message")
+                            if mut_status.is_empty() {
+                                mut_status = value_str(first, "reason")
+                            }
+                        }
+                    }
+                }
+            }
+            return (code, mut_msg, mut_status)
+        }
+        if e.as_str() is .Some(oauth_err) {
+            let desc = value_str(root, "error_description")
+            if desc.is_empty() {
+                return (0i32, oauth_err, "")
+            }
+            return (0i32, "$oauth_err: $desc", "")
+        }
+    }
+    (0i32, "", "")
+}
+
+priv fn parse_bq_error_reason(body: [u8]) -> str {
+    let root = std.json.Value.parse_bytes(body) ?? return ""
+    let err = root.get_view("error")
+    if err is .Some(e) {
+        if e.get_view("errors") is .Some(errs) {
+            if errs.is_array() && errs.len() > 0u64 {
+                if errs.at_view(0u64) is .Some(first) {
+                    return value_str(first, "reason")
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn error_kind_for(status: u16, reason: str) -> fang.core.ErrorKind {
+    if status == 401u16 {
+        return .Auth
+    }
+    if status == 403u16 {
+        if ieq(reason, "rateLimitExceeded") || ieq(reason, "quotaExceeded")
+            || ieq(reason, "backendError") || ieq(reason, "userRateLimitExceeded")
+            || ieq(reason, "dailyLimitExceeded")
+        {
+            return .Transient
+        }
+        return .Auth
+    }
+    if status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 {
+        return .Transient
+    }
+    if status == 408u16 || status == 504u16 {
+        return .Timeout
+    }
+    if status == 409u16 {
+        return .Conflict
+    }
+    if status == 400u16 || status == 404u16 || status == 422u16 {
+        return .Query
+    }
+    if status >= 400u16 && status < 500u16 {
+        return .Query
+    }
+    if status >= 500u16 && status < 600u16 {
+        return .Transient
+    }
+    .Protocol
+}
+
+priv fn response_error(c: Client, resp: fang.tls.HttpResponse, context: str) -> fang.core.Error {
+    let (parsed_code, parsed_msg, parsed_status) = parse_bq_error_fields(resp.body.view_of())
+    let reason = parse_bq_error_reason(resp.body.view_of())
+    let kind = error_kind_for(resp.status, reason)
+    let code = if parsed_code != 0i32 { parsed_code } else { resp.status.to_i32() }
+    let message = if parsed_msg.is_empty() {
+        "BigQuery $context failed with HTTP ${resp.status}"
+    } else if parsed_status.is_empty() {
+        parsed_msg
+    } else {
+        "$parsed_status: $parsed_msg"
+    }
+    let err = client_error(c, kind, code, message)
+    if kind is .Conflict {
+        return fang.core.Error.with_retryable(err, false)
+    }
+    err
+}
+
+/// Build the RS256 service-account JWT assertion.
+priv fn service_account_assertion(
+    params: JwtParams,
+    iat_seconds: u64,
+) -> str needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let header_b64 = base64url_encode(std.bytes.of_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}"))
+    let claims = std.bytes.Bytes.with_capacity(256u64)
+    claims.push_str("{\"iss\":")
+    claims.push_str(json_quoted(params.client_email))
+    claims.push_str(",\"scope\":")
+    claims.push_str(json_quoted(params.scope))
+    claims.push_str(",\"aud\":")
+    claims.push_str(json_quoted(params.token_uri))
+    claims.push_str(",\"iat\":")
+    claims.push_u64(iat_seconds)
+    claims.push_str(",\"exp\":")
+    claims.push_u64(iat_seconds + JWT_LIFETIME_SECONDS)
+    claims.push_byte('}')
+    let claims_text = claims.to_str() ?? ""
+    let claims_b64 = base64url_encode(std.bytes.of_str(claims_text))
+    let signing_input = "$header_b64.$claims_b64"
+    let key_bytes = std.bytes.of_str(params.private_key_pem)
+    let message_bytes = std.bytes.of_str(signing_input)
+    let signature = try {
+        fang.tls.rs256_sign(key_bytes.view_of(), message_bytes.view_of())?
+    } catch {
+        _ => fail fang.core.Error.new(.Auth, "service account JWT signing failed"),
+    }
+    let signature_b64 = base64url_encode(signature)
+    "$signing_input.$signature_b64"
+}
+
+priv fn unix_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { return 0u64 }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+priv fn exchange_service_account_token(
+    c: Client,
+    token_uri: str,
+    assertion: str,
+) -> (str, u64)
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let form = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${url_encode(assertion)}"
+    let headers: Vec<fang.tls.HttpHeader> = []
+    headers.push(fang.tls.HttpHeader {
+        name: "Content-Type",
+        value: "application/x-www-form-urlencoded",
+    })
+    headers.push(fang.tls.HttpHeader { name: "Accept", value: "application/json" })
+    let resp = try {
+        raw_http(c, .Post, token_uri, move headers, form)?
+    } catch {
+        e => fail map_oauth_tls_error_keep(c, e)
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let (_, msg, _) = parse_bq_error_fields(resp.body.view_of())
+        let message = if msg.is_empty() {
+            "OAuth token request failed with HTTP ${resp.status}"
+        } else {
+            "OAuth token request failed: $msg"
+        }
+        let kind: fang.core.ErrorKind = if resp.status == 429u16 || resp.status >= 500u16 {
+            .Transient
+        } else {
+            .Auth
+        }
+        fail client_error_extra(c, kind, resp.status.to_i32(), message, assertion)
+    }
+    let root = std.json.Value.parse_bytes(resp.body.view_of()) ?? fail client_error(
+        c, .Auth, resp.status.to_i32(), "OAuth token response is not valid JSON",
+    )
+    let token = value_str(root, "access_token")
+    if token.is_empty() {
+        fail client_error_extra(c, .Auth, resp.status.to_i32(), "OAuth token response missing access_token", assertion)
+    }
+    let raw_expires = match value_opt_u64(root, "expires_in") {
+        .Some(n) => n,
+        .None => JWT_LIFETIME_SECONDS,
+    }
+    let expires_in = std.num.min(raw_expires, MAX_TOKEN_LIFETIME_SECONDS)
+    (token, expires_in)
+}
+
+priv fn map_oauth_tls_error_keep(c: Client, e: fang.core.Error) -> fang.core.Error {
+    if e.kind is .LimitExceeded {
+        return fang.core.Error.sanitized(e)
+    }
+    client_error(c, .Auth, 0i32, "OAuth token request transport failed: ${e.message}")
+}
+
+priv fn ensure_token(mut c: Client) -> str
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    match c.auth {
+        .EmulatorAnonymous => return "",
+        .BearerToken { token } => return token.clone(),
+        .ServiceAccountJwt { .. } => (),
+    }
+    let params = match jwt_params(c.auth) {
+        .Some(p) => p,
+        .None => return "",
+    }
+    let now = std.sys.Clock.now()
+    if c.access_token.len() > 0u64 && now < c.access_token_valid_until_ns {
+        return c.access_token.clone()
+    }
+    let assertion = service_account_assertion(params, unix_seconds())?
+    let (token, expires_in) = exchange_service_account_token(c, params.token_uri, assertion)?
+    let margin: u64 = if expires_in > 120u64 { 60u64 } else { expires_in / 2u64 }
+    let usable_seconds = if expires_in > margin { expires_in - margin } else { 0u64 }
+    let budget_ns = usable_seconds * 1_000_000_000u64
+    let now2 = std.sys.Clock.now()
+    let valid_until = if budget_ns > std.u64.MAX - now2 { std.u64.MAX } else { now2 + budget_ns }
+    c.access_token = token.clone()
+    c.access_token_valid_until_ns = valid_until
+    token
+}
+
+priv fn authorized_request(
+    mut c: Client,
+    method: fang.tls.Method,
+    url: str,
+    body: str,
+    content_type: str,
+) -> fang.tls.HttpResponse
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let headers: Vec<fang.tls.HttpHeader> = []
+    headers.push(fang.tls.HttpHeader { name: "Accept", value: "application/json" })
+    if content_type.len() > 0u64 {
+        headers.push(fang.tls.HttpHeader { name: "Content-Type", value: content_type.clone() })
+    }
+    let token = ensure_token(mut c)?
+    if token.len() > 0u64 {
+        headers.push(fang.tls.HttpHeader { name: "Authorization", value: "Bearer $token" })
+    }
+    raw_http(c, method, url, move headers, body)?
+}
+
+priv fn build_query_body(c: Client, sql: str, options: QueryOptions, request_id: str) -> str fails { fang.core.Error } {
+    let dataset = if options.default_dataset.len() > 0u64 {
+        options.default_dataset.clone()
+    } else {
+        c.default_dataset.clone()
+    }
+    if dataset.len() > 0u64 {
+        validate_component(dataset, "default_dataset", 1_024u64)?
+    }
+    let location = if options.location.len() > 0u64 {
+        options.location.clone()
+    } else {
+        c.location.clone()
+    }
+    if location.len() > 0u64 {
+        validate_component(location, "location", 128u64)?
+    }
+    let out = std.bytes.Bytes.with_capacity(sql.len() + 256u64)
+    out.push_str("{\"query\":")
+    out.push_str(json_quoted(sql))
+    out.push_str(",\"useLegacySql\":")
+    out.push_str(if options.use_legacy_sql { "true" } else { "false" })
+    if dataset.len() > 0u64 {
+        out.push_str(",\"defaultDataset\":{\"projectId\":")
+        out.push_str(json_quoted(c.project_id))
+        out.push_str(",\"datasetId\":")
+        out.push_str(json_quoted(dataset))
+        out.push_byte('}')
+    }
+    if location.len() > 0u64 {
+        out.push_str(",\"location\":")
+        out.push_str(json_quoted(location))
+    }
+    if options.max_results > 0u64 {
+        out.push_str(",\"maxResults\":")
+        out.push_u64(options.max_results)
+    }
+    if options.timeout_ms > 0u64 {
+        out.push_str(",\"timeoutMs\":")
+        out.push_u64(options.timeout_ms)
+    }
+    out.push_str(",\"requestId\":")
+    out.push_str(json_quoted(request_id))
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+/// Execute a SQL query with default options.
+pub fn Client.query(mut c: Client, sql: str) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    c.query_with_options(sql, QueryOptions {})?
+}
+
+/// Execute a SQL query with options, polling incomplete jobs and following
+/// `pageToken` pages while enforcing configured limits.
+pub fn Client.query_with_options(
+    mut c: Client,
+    sql: str,
+    options: QueryOptions,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    if sql.trim().is_empty() {
+        fail fang.core.Error.new(.Query, "SQL query must not be empty")
+    }
+    let request_id = bq_make_uuid(c.request_counter)
+    c.request_counter += 1u64
+    let body = build_query_body(c, sql, options, request_id)?
+    let url = "${c.endpoint}/bigquery/v2/projects/${url_encode(c.project_id)}/queries"
+    let resp = try {
+        authorized_request(mut c, .Post, url, body, "application/json")?
+    } catch {
+        e => {
+            if e.kind is .Timeout {
+                fail fang.core.Error.with_retryable(e, false)
+            }
+            fail e
+        },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail response_error(c, resp, "query")
+    }
+    let mut_columns: Vec<fang.core.ColumnMeta> = []
+    let mut_rows: Vec<Vec<fang.core.Value>> = []
+    let raw_page = try {
+        parse_query_page(resp.body.view_of(), mut_columns, c.limits)?
+    } catch {
+        std.json.Bad { .. } => fail client_error(c, .Protocol, 0i32, "BigQuery query response is not valid JSON"),
+        e => fail e,
+    }
+    let page = raw_page
+    let job_id_local = page.job_id
+    let location_local = page.location
+    let page_token_local = page.page_token
+    let page_complete_local = page.job_complete
+    let cache_hit_local = page.cache_hit
+    let total_opt = page.total_rows
+    let dml_opt = page.num_dml_affected_rows
+    mut_columns = page.columns.clone()
+    let initial_rows = page.rows
+    for row in move initial_rows {
+        mut_rows.push(move row)
+    }
+    let job_id = job_id_local
+    let mut_location = location_local
+    let mut_page_token = page_token_local
+    let mut_complete = page_complete_local
+    let mut_cache_hit = cache_hit_local
+    let mut_total: u64 = 0u64
+    let has_total = false
+    match total_opt {
+        .Some(v) => {
+            mut_total = v
+            has_total = true
+        },
+        .None => (),
+    }
+    let mut_dml: Option<i64> = dml_opt
+    if mut_rows.len() > c.limits.max_rows {
+        fail fang.core.Error.new(.LimitExceeded, "result rows exceed max_rows")
+    }
+    let pages: u64 = 1u64
+    while !mut_complete || !mut_page_token.is_empty() {
+        if pages >= 10_000u64 {
+            fail fang.core.Error.new(.Protocol, "BigQuery query exceeded pagination limit")
+        }
+        if job_id.is_empty() {
+            fail fang.core.Error.new(.Protocol, "BigQuery response missing jobId for continued query")
+        }
+        let base_path = "${c.endpoint}/bigquery/v2/projects/${url_encode(c.project_id)}/queries/${url_encode(job_id)}"
+        let mut_url = base_path.clone()
+        let mut_first = true
+        if !mut_page_token.is_empty() {
+            mut_url.push("?pageToken=${url_encode(mut_page_token)}")
+            mut_first = false
+        }
+        if !mut_location.is_empty() {
+            if mut_first {
+                mut_url.push("?location=${url_encode(mut_location)}")
+                mut_first = false
+            } else {
+                mut_url.push("&location=${url_encode(mut_location)}")
+            }
+        }
+        if options.max_results > 0u64 {
+            if mut_first {
+                mut_url.push("?maxResults=${options.max_results}")
+                mut_first = false
+            } else {
+                mut_url.push("&maxResults=${options.max_results}")
+            }
+        }
+        let get_resp = authorized_request(mut c, .Get, mut_url, "", "")?
+        if get_resp.status < 200u16 || get_resp.status >= 300u16 {
+            fail response_error(c, get_resp, "query results")
+        }
+        let next_raw = try {
+            parse_query_page(get_resp.body.view_of(), mut_columns, c.limits)?
+        } catch {
+            std.json.Bad { .. } => fail client_error(c, .Protocol, 0i32, "BigQuery query response is not valid JSON"),
+            e => fail e,
+        }
+        let next_page = next_raw
+        if next_page.columns.len() > 0u64 || mut_columns.len() == 0u64 {
+            mut_columns = next_page.columns.clone()
+        }
+        if !next_page.job_id.is_empty() {
+            job_id = next_page.job_id.clone()
+        }
+        if !next_page.location.is_empty() {
+            mut_location = next_page.location.clone()
+        }
+        mut_page_token = next_page.page_token.clone()
+        mut_complete = next_page.job_complete
+        if next_page.cache_hit {
+            mut_cache_hit = true
+        }
+        match next_page.total_rows {
+            .Some(v) => {
+                mut_total = v
+                has_total = true
+            },
+            .None => (),
+        }
+        match next_page.num_dml_affected_rows {
+            .Some(v) => mut_dml = .Some(v),
+            .None => (),
+        }
+        for row in move next_page.rows {
+            if mut_rows.len() >= c.limits.max_rows {
+                fail fang.core.Error.new(.LimitExceeded, "result rows exceed max_rows")
+            }
+            mut_rows.push(move row)
+        }
+        pages += 1u64
+    }
+    if !has_total {
+        mut_total = mut_rows.len()
+    }
+    QueryResult {
+        job_id,
+        columns: mut_columns,
+        rows: mut_rows,
+        total_rows: mut_total,
+        num_dml_affected_rows: mut_dml,
+        cache_hit: mut_cache_hit,
+    }
+}
+
+/// Quote a BigQuery identifier with backticks, escaping backslashes and
+/// embedded backticks.
+pub fn quote_ident(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 2u64)
+    out.push_byte('`')
+    for b in std.bytes.of_str(name) {
+        if b == '`' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('`')
+    out.to_str() ?? ""
+}
+
+/// Create a dataset in the configured project.
+pub fn Client.create_dataset(mut c: Client, dataset_id: str) -> ()
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    validate_component(dataset_id, "dataset_id", 1_024u64)?
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"datasetReference\":{\"projectId\":")
+    out.push_str(json_quoted(c.project_id))
+    out.push_str(",\"datasetId\":")
+    out.push_str(json_quoted(dataset_id))
+    out.push_str("}")
+    if !c.location.is_empty() {
+        out.push_str(",\"location\":")
+        out.push_str(json_quoted(c.location))
+    }
+    out.push_byte('}')
+    let body = out.to_str() ?? ""
+    let url = "${c.endpoint}/bigquery/v2/projects/${url_encode(c.project_id)}/datasets"
+    let resp = authorized_request(mut c, .Post, url, body, "application/json")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail response_error(c, resp, "create dataset")
+    }
+}
+
+/// Return true when the dataset exists; HTTP 404 maps to false.
+pub fn Client.dataset_exists(mut c: Client, dataset_id: str) -> bool
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    validate_component(dataset_id, "dataset_id", 1_024u64)?
+    let url = "${c.endpoint}/bigquery/v2/projects/${url_encode(c.project_id)}/datasets/${url_encode(dataset_id)}"
+    let resp = authorized_request(mut c, .Get, url, "", "")?
+    if resp.status == 404u16 {
+        return false
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return true
+    }
+    fail response_error(c, resp, "get dataset")
+}
+
+/// Delete a dataset, optionally deleting its tables first.
+pub fn Client.delete_dataset(mut c: Client, dataset_id: str, delete_contents: bool) -> ()
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    validate_component(dataset_id, "dataset_id", 1_024u64)?
+    let flag = if delete_contents { "true" } else { "false" }
+    let url = "${c.endpoint}/bigquery/v2/projects/${url_encode(c.project_id)}/datasets/${url_encode(dataset_id)}?deleteContents=$flag"
+    let resp = authorized_request(mut c, .Delete, url, "", "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail response_error(c, resp, "delete dataset")
+    }
+}
+
+/// Delete a table. HTTP 404 is reported as a query error.
+pub fn Client.delete_table(mut c: Client, dataset_id: str, table_id: str) -> ()
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    validate_component(dataset_id, "dataset_id", 1_024u64)?
+    validate_component(table_id, "table_id", 1_024u64)?
+    let url = "${c.endpoint}/bigquery/v2/projects/${url_encode(c.project_id)}/datasets/${url_encode(dataset_id)}/tables/${url_encode(table_id)}"
+    let resp = authorized_request(mut c, .Delete, url, "", "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail response_error(c, resp, "delete table")
+    }
+}
+
+/// Fetch table metadata. HTTP 404 maps to `.None`.
+pub fn Client.get_table_meta(mut c: Client, dataset_id: str, table_id: str) -> Option<TableMeta>
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    validate_component(dataset_id, "dataset_id", 1_024u64)?
+    validate_component(table_id, "table_id", 1_024u64)?
+    let selected = "lastModifiedTime,etag,numRows,numBytes,schema,type,streamingBuffer"
+    let url = "${c.endpoint}/bigquery/v2/projects/${url_encode(c.project_id)}/datasets/${url_encode(dataset_id)}/tables/${url_encode(table_id)}?selectedFields=${url_encode(selected)}"
+    let resp = authorized_request(mut c, .Get, url, "", "")?
+    if resp.status == 404u16 {
+        return .None
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail response_error(c, resp, "get table metadata")
+    }
+    let root = std.json.Value.parse_bytes(resp.body.view_of()) ?? fail client_error(
+        c, .Protocol, resp.status.to_i32(), "BigQuery table metadata response is not valid JSON",
+    )
+    let columns: Vec<fang.core.ColumnMeta> = if root.get_view("schema") is .Some(schema) {
+        try {
+            parse_columns(schema, c.limits)?
+        } catch {
+            e => fail e,
+        }
+    } else {
+        []
+    }
+    let has_streaming = if root.get_view("streamingBuffer") is .Some(sb) {
+        !sb.is_null()
+    } else {
+        false
+    }
+    .Some(TableMeta {
+        table_type: value_str(root, "type"),
+        last_modified_time: value_str(root, "lastModifiedTime"),
+        etag: value_str(root, "etag"),
+        num_rows: value_u64_or(root, "numRows", 0u64),
+        num_bytes: value_u64_or(root, "numBytes", 0u64),
+        has_streaming_buffer: has_streaming,
+        columns,
+    })
+}
+
+/// Fetch job status metadata.
+pub fn Client.get_job_status(mut c: Client, job_id: str) -> JobStatus
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    validate_component(job_id, "job_id", 1_024u64)?
+    let mut_url = "${c.endpoint}/bigquery/v2/projects/${url_encode(c.project_id)}/jobs/${url_encode(job_id)}"
+    if !c.location.is_empty() {
+        mut_url.push("?location=${url_encode(c.location)}")
+    }
+    let resp = authorized_request(mut c, .Get, mut_url, "", "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail response_error(c, resp, "get job status")
+    }
+    let root = std.json.Value.parse_bytes(resp.body.view_of()) ?? fail client_error(
+        c, .Protocol, resp.status.to_i32(), "BigQuery job status response is not valid JSON",
+    )
+    let out_job_id = if root.get_view("jobReference") is .Some(jr) {
+        value_str(jr, "jobId")
+    } else {
+        ""
+    }
+    let mut_job_type = ""
+    if root.get_view("configuration") is .Some(cfg) {
+        if cfg.get_view("query") is .Some(_) {
+            mut_job_type = "QUERY"
+        } else if cfg.get_view("load") is .Some(_) {
+            mut_job_type = "LOAD"
+        } else if cfg.get_view("copy") is .Some(_) {
+            mut_job_type = "COPY"
+        } else if cfg.get_view("extract") is .Some(_) {
+            mut_job_type = "EXTRACT"
+        }
+    }
+    let state = ""
+    let has_error = false
+    let error_message = ""
+    let num_dml_affected_rows: Option<i64> = .None
+    if root.get_view("status") is .Some(status) {
+        state = value_str(status, "state")
+        if status.get_view("errorResult") is .Some(er) {
+            has_error = true
+            error_message = value_str(er, "message")
+        }
+    }
+    if root.get_view("statistics") is .Some(stats) {
+        if stats.get_view("query") is .Some(q) {
+            num_dml_affected_rows = value_opt_i64(q, "numDmlAffectedRows")
+        }
+    }
+    let complete = state == "DONE"
+    JobStatus {
+        job_id: if out_job_id.is_empty() { job_id.clone() } else { out_job_id },
+        job_type: mut_job_type,
+        state,
+        job_complete: complete,
+        has_error,
+        error_message,
+        num_dml_affected_rows,
+    }
+}

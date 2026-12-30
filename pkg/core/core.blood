@@ -152,6 +152,8 @@ priv fn is_sensitive_key_bytes(src: [u8], start: u64, end: u64) -> bool {
         "token", "access_token", "refresh_token", "id_token",
         "secret", "client_secret", "api_key", "apikey",
         "authorization", "cookie", "sig", "signature", "sas",
+        "assertion", "private_key", "privatekey", "passphrase",
+        "mastertoken", "accesstoken", "refreshtoken",
     ]
     for key in keys {
         let kb = std.bytes.of_str(key)
@@ -165,7 +167,10 @@ priv fn is_sensitive_key_bytes(src: [u8], start: u64, end: u64) -> bool {
             if same { return true }
         }
     }
-    for suffix in ["_token", "_secret", "_password", "_passwd", "_apikey", "_api_key"] {
+    for suffix in [
+        "_token", "_secret", "_password", "_passwd", "_apikey", "_api_key",
+        "token", "secret", "password", "passphrase", "privatekey", "private_key", "assertion",
+    ] {
         let sb = std.bytes.of_str(suffix)
         if len >= sb.len() {
             let off = len - sb.len()
@@ -179,6 +184,30 @@ priv fn is_sensitive_key_bytes(src: [u8], start: u64, end: u64) -> bool {
         }
     }
     false
+}
+
+priv fn word_is_bearer(src: [u8], start: u64, end: u64) -> bool {
+    let word = "bearer"
+    let wb = std.bytes.of_str(word)
+    if end - start != wb.len() {
+        return false
+    }
+    for k in 0..wb.len() {
+        if lower_byte(src[start + k]) != wb[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_bearer(src: [u8], at: u64) -> bool {
+    if at + 6u64 >= src.len() {
+        return false
+    }
+    if !word_is_bearer(src, at, at + 6u64) {
+        return false
+    }
+    src[at + 6u64] == ' ' || src[at + 6u64] == '\t'
 }
 
 priv fn value_delimiter(b: u8) -> bool {
@@ -215,7 +244,6 @@ pub fn redact(text: str) -> str {
             while scan < auth_end {
                 if src[scan] == '@' {
                     at_pos = .Some(scan)
-                    break
                 }
                 scan += 1u64
             }
@@ -238,7 +266,7 @@ pub fn redact(text: str) -> str {
             while ident_end < src.len() && is_ident_char(src[ident_end]) {
                 ident_end += 1u64
             }
-            if ident_end - start > 0u64 && ident_end - start <= 32u64
+            if ident_end - start > 0u64 && ident_end - start <= 64u64
                 && is_sensitive_key_bytes(src, start, ident_end)
             {
                 let sep = ident_end
@@ -260,20 +288,44 @@ pub fn redact(text: str) -> str {
                     if value_start < src.len() && (src[value_start] == '"' || src[value_start] == '\'') {
                         let quote = src[value_start]
                         let value_end = value_start + 1u64
+                        let closed = false
                         while value_end < src.len() {
                             if src[value_end] == quote {
                                 let escaped = value_end > value_start + 1u64 && src[value_end - 1u64] == '\\'
-                                if !escaped { break }
+                                if !escaped {
+                                    closed = true
+                                    break
+                                }
                             }
                             value_end += 1u64
                         }
-                        if value_end < src.len() {
+                        if closed {
                             out.push_byte(quote)
                             out.push_str(REDACTED)
                             out.push_byte(quote)
                             i = value_end + 1u64
                             continue
                         }
+                        // Unterminated quoted secret: scrub the rest of the line.
+                        let stop = value_start + 1u64
+                        while stop < src.len() && src[stop] != '\r' && src[stop] != '\n' {
+                            stop += 1u64
+                        }
+                        out.push_byte(quote)
+                        out.push_str(REDACTED)
+                        i = stop
+                        continue
+                    } else if starts_bearer(src, value_start) {
+                        let token_end = value_start + 6u64
+                        while token_end < src.len() && (src[token_end] == ' ' || src[token_end] == '\t') {
+                            token_end += 1u64
+                        }
+                        while token_end < src.len() && !value_delimiter(src[token_end]) {
+                            token_end += 1u64
+                        }
+                        out.push_str(REDACTED)
+                        i = token_end
+                        continue
                     } else {
                         let value_end = value_start
                         if colon_sep {
@@ -294,6 +346,29 @@ pub fn redact(text: str) -> str {
                     continue
                 }
             }
+            if word_is_bearer(src, start, ident_end) {
+                out.push_bytes(src[start..ident_end])
+                let pos = ident_end
+                let had_space = false
+                while pos < src.len() && (src[pos] == ' ' || src[pos] == '\t') {
+                    out.push_byte(src[pos])
+                    pos += 1u64
+                    had_space = true
+                }
+                if had_space && pos < src.len() {
+                    let token_end = pos
+                    while token_end < src.len() && !value_delimiter(src[token_end]) {
+                        token_end += 1u64
+                    }
+                    if token_end > pos {
+                        out.push_str(REDACTED)
+                        i = token_end
+                        continue
+                    }
+                }
+                i = pos
+                continue
+            }
             out.push_bytes(src[start..ident_end])
             i = ident_end
             continue
@@ -310,6 +385,8 @@ pub const DEFAULT_MAX_ROWS: u64 = 100_000
 pub const DEFAULT_MAX_COLUMNS: u64 = 1_024
 pub const DEFAULT_MAX_VALUE_BYTES: u64 = 1_048_576
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 67_108_864
+pub const DEFAULT_MAX_RESULT_SETS: u64 = 1_024
+pub const DEFAULT_MAX_RESULT_CELLS: u64 = 1_000_000
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000
 pub const DEFAULT_IO_TIMEOUT_MS: u64 = 30_000
 
@@ -320,6 +397,8 @@ pub struct Limits {
     pub max_columns: u64 = DEFAULT_MAX_COLUMNS
     pub max_value_bytes: u64 = DEFAULT_MAX_VALUE_BYTES
     pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES
+    pub max_result_sets: u64 = DEFAULT_MAX_RESULT_SETS
+    pub max_result_cells: u64 = DEFAULT_MAX_RESULT_CELLS
     pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
     pub io_timeout_ms: u64 = DEFAULT_IO_TIMEOUT_MS
 }
@@ -337,6 +416,12 @@ pub fn Limits.check(limits: Limits) fails { Error } {
     }
     if limits.max_response_bytes == 0u64 {
         fail Error.new(.InvalidConfig, "max_response_bytes must be greater than zero")
+    }
+    if limits.max_result_sets == 0u64 {
+        fail Error.new(.InvalidConfig, "max_result_sets must be greater than zero")
+    }
+    if limits.max_result_cells == 0u64 {
+        fail Error.new(.InvalidConfig, "max_result_cells must be greater than zero")
     }
     if limits.connect_timeout_ms == 0u64 {
         fail Error.new(.InvalidConfig, "connect_timeout_ms must be greater than zero")

@@ -1,0 +1,355 @@
+/// Shared Snowflake types, configuration, endpoints and SQL helpers.
+namespace fang.snowflake
+
+/// Snowflake authentication modes.
+///
+/// `Emulator` is accepted ONLY for loopback plaintext HTTP endpoints with
+/// `allow_insecure_loopback_http: true`; every other endpoint fails closed.
+/// `Password` is for the internal Session login protocol and loopback tests.
+@derive(Eq)
+pub enum Auth {
+    KeyPairJwt { account: str, user: str, private_key_pem: str }
+    ProgrammaticAccessToken { token: str }
+    OAuthToken { token: str }
+    Password { user: str, password: str }
+    Emulator { token: str = "fake", user: str = "TEST", password: str = "test" }
+}
+
+/// A secret-free label for diagnostics and logs.
+pub fn Auth.kind_name(a: Auth) -> str {
+    match a {
+        .KeyPairJwt { .. } => "KEYPAIR_JWT"
+        .ProgrammaticAccessToken { .. } => "PROGRAMMATIC_ACCESS_TOKEN"
+        .OAuthToken { .. } => "OAUTH"
+        .Password { .. } => "PASSWORD"
+        .Emulator { .. } => "EMULATOR"
+    }
+}
+
+/// Caller configuration for [[SqlClient]] and [[Session]].
+///
+/// `endpoint` defaults to `https://<account>.snowflakecomputing.com`.
+/// `limits` bounds response bytes, columns, rows, values and deadlines.
+pub struct Config {
+    pub account: str
+    pub database: str = ""
+    pub schema: str = ""
+    pub warehouse: str = ""
+    pub role: str = ""
+    pub auth: Auth
+    pub endpoint: str = ""
+    pub ca_pem: str = ""
+    pub allow_insecure_loopback_http: bool = false
+    pub limits: fang.core.Limits = fang.core.Limits {}
+}
+
+/// Optional per-request SQL API v2 options.
+@derive(Eq, Show)
+pub struct QueryOptions {
+    /// Statement timeout in seconds; omitted from the request when zero.
+    pub timeout_seconds: u64 = 60
+    /// Raw JSON object for `parameters`; omitted when empty.
+    pub parameters: str = ""
+}
+
+/// Hard cap on SQL API v2 result partitions fetched for one statement.
+pub const MAX_PARTITIONS: u64 = 1_000u64
+
+/// Decoded statement result shared by both SQL API v2 and internal Session queries.
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub statement_handle: str = ""
+    pub columns: Vec<fang.core.ColumnMeta> = []
+    pub rows: Vec<Vec<fang.core.Value>> = []
+    pub total_rows: u64 = 0
+}
+
+/// Quote a SQL identifier with double quotes, doubling embedded quotes.
+pub fn quote_ident(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 2u64)
+    out.push_byte('"')
+    let src = std.bytes.of_str(name)
+    for b in src {
+        out.push_byte(b)
+        if b == '"' {
+            out.push_byte('"')
+        }
+    }
+    out.push_byte('"')
+    out.into_str() ?? ""
+}
+
+/// SQL returning a table's last change commit time via Snowflake's system function.
+///
+/// Snowflake string literals treat backslash as an escape character, so both
+/// `\` and `'` are escaped to keep arbitrary input inside one string literal.
+pub fn change_commit_time_sql(qualified_table: str) -> str {
+    let escaped = qualified_table.replace("\\", "\\\\").replace("'", "''")
+    "SELECT SYSTEM$$LAST_CHANGE_COMMIT_TIME('$escaped')"
+}
+
+/// Escape a string for embedding in a JSON document.
+priv fn sf_json_quote(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    out.push_byte('"')
+    let src = std.bytes.of_str(text)
+    for b in src {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0Cu8 {
+            out.push_str("\\f")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() >> 4u64))
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() & 0x0Fu64))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.into_str() ?? "\"\""
+}
+
+/// Parse an endpoint into `(plain_http, lowercase_host)`.
+priv fn sf_endpoint_host(url: str) -> (bool, str) fails { fang.core.Error } {
+    let u = url.trim()
+    let plain: bool = false
+    let scheme_len: u64 = 0
+    if u.starts_with("http://") {
+        plain = true
+        scheme_len = 7u64
+    } else if u.starts_with("https://") {
+        plain = false
+        scheme_len = 8u64
+    } else {
+        fail fang.core.Error.new(.InvalidConfig, "endpoint must start with https:// or http://")
+    }
+    let raw = std.bytes.of_str(u)
+    if scheme_len >= raw.len() {
+        fail fang.core.Error.new(.InvalidConfig, "endpoint is missing a host")
+    }
+    let auth_end = raw.len()
+    let i = scheme_len
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+        i += 1u64
+    }
+    if auth_end == scheme_len {
+        fail fang.core.Error.new(.InvalidConfig, "endpoint is missing a host")
+    }
+    let authority = u[scheme_len..auth_end]
+    if authority.contains("@") {
+        fail fang.core.Error.new(.InvalidConfig, "endpoint must not contain userinfo")
+    }
+    let ab = std.bytes.of_str(authority)
+    let host = ""
+    if ab.len() > 0u64 && ab[0u64] == '[' {
+        let close = ab.len()
+        let found = for j in 0..ab.len() {
+            if ab[j] == ']' {
+                close = j
+                break true
+            }
+        } else { false }
+        if !found {
+            fail fang.core.Error.new(.InvalidConfig, "invalid IPv6 host in endpoint")
+        }
+        host = authority[1u64..close]
+    } else {
+        let colon = ab.len()
+        for j in 0..ab.len() {
+            if ab[j] == ':' {
+                colon = j
+                break
+            }
+        }
+        host = authority[0..colon]
+    }
+    if host.is_empty() {
+        fail fang.core.Error.new(.InvalidConfig, "endpoint is missing a host")
+    }
+    let host_owned = host.clone()
+    (plain, std.text.ascii_lower_str(host_owned))
+}
+
+priv fn sf_strip_trailing_slashes(endpoint: str) -> str {
+    let raw = std.bytes.of_str(endpoint)
+    let end = raw.len()
+    while end > 0u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == raw.len() {
+        return endpoint.clone()
+    }
+    std.text.from_utf8_slice(raw[0..end]) ?? endpoint.clone()
+}
+
+/// Resolve and validate the configured endpoint, enforcing loopback-only HTTP.
+priv fn sf_resolve_endpoint(config: Config) -> str fails { fang.core.Error } {
+    let raw = if !config.endpoint.trim().is_empty() {
+        config.endpoint.trim()
+    } else {
+        if config.account.is_empty() {
+            fail fang.core.Error.new(.InvalidConfig, "account is required when endpoint is not set")
+        }
+        "https://${config.account}.snowflakecomputing.com"
+    }
+    let endpoint = sf_strip_trailing_slashes(raw)
+    let (plain, host) = sf_endpoint_host(endpoint)?
+    if plain {
+        let loopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
+        if !loopback {
+            fail fang.core.Error.new(.InvalidConfig, "plaintext HTTP is only allowed for loopback endpoints")
+        }
+        if !config.allow_insecure_loopback_http {
+            fail fang.core.Error.new(.InvalidConfig, "plaintext HTTP requires allow_insecure_loopback_http")
+        }
+    }
+    endpoint
+}
+
+priv fn sf_is_loopback_http(endpoint: str) -> bool fails { fang.core.Error } {
+    let (plain, host) = sf_endpoint_host(endpoint)?
+    plain && (host == "127.0.0.1" || host == "localhost")
+}
+
+/// Validate shared config and auth endpoint constraints.
+priv fn sf_validate_config(config: Config) -> str fails { fang.core.Error } {
+    config.limits.check()?
+    auth_validate_account(config.account)?
+    let endpoint = sf_resolve_endpoint(config)?
+    let (plain, host) = sf_endpoint_host(endpoint)?
+    match config.auth {
+        .Emulator { .. } => {
+            let ok = plain && config.allow_insecure_loopback_http
+                && (host == "127.0.0.1" || host == "localhost")
+            if !ok {
+                fail fang.core.Error.new(
+                    .InvalidConfig,
+                    "emulator auth is only allowed for http://127.0.0.1 or http://localhost with allow_insecure_loopback_http",
+                )
+            }
+        }
+        .KeyPairJwt { account, user, .. } => {
+            auth_validate_account(account)?
+            if user.trim().is_empty() {
+                fail fang.core.Error.new(.InvalidConfig, "key-pair JWT requires account and user")
+            }
+        }
+        .Password { user, .. } => {
+            if user.trim().is_empty() {
+                fail fang.core.Error.new(.InvalidConfig, "password auth requires user")
+            }
+        }
+        .ProgrammaticAccessToken { token } => {
+            if token.trim().is_empty() {
+                fail fang.core.Error.new(.InvalidConfig, "programmatic access token is empty")
+            }
+        }
+        .OAuthToken { token } => {
+            if token.trim().is_empty() {
+                fail fang.core.Error.new(.InvalidConfig, "OAuth token is empty")
+            }
+        }
+    }
+    endpoint
+}
+
+priv fn sf_scrub_secret(text: str, secret: str) -> str {
+    if text.is_empty() || secret.is_empty() {
+        return text.clone()
+    }
+    text.replace(secret, fang.core.REDACTED)
+}
+
+/// Remove every credential carried by `auth` from `text`.
+priv fn sf_scrub_auth(auth: Auth, text: str) -> str {
+    let out = text.clone()
+    match auth {
+        .KeyPairJwt { private_key_pem, .. } => {
+            out = sf_scrub_secret(out, private_key_pem)
+        }
+        .ProgrammaticAccessToken { token } => {
+            out = sf_scrub_secret(out, token)
+        }
+        .OAuthToken { token } => {
+            out = sf_scrub_secret(out, token)
+        }
+        .Password { password, .. } => {
+            out = sf_scrub_secret(out, password)
+        }
+        .Emulator { token, password, .. } => {
+            out = sf_scrub_secret(out, token)
+            out = sf_scrub_secret(out, password)
+        }
+    }
+    out
+}
+
+/// Scrub auth secrets from an existing core error, preserving its classification.
+priv fn sf_scrub_error_auth(e: fang.core.Error, auth: Auth) -> fang.core.Error {
+    let message = sf_scrub_auth(auth, e.message)
+    fang.core.Error {
+        kind: e.kind,
+        code: e.code,
+        sql_state: e.sql_state.clone(),
+        message: fang.core.redact(message),
+        retryable: e.retryable,
+    }
+}
+
+/// Build a compact UUIDv4-shaped opaque request identifier.
+///
+/// Mixes per-process atomic/monotonic IDs, wall-clock nanoseconds, monotonic
+/// nanoseconds and the per-client counter so separate processes never emit the
+/// same `requestId`.
+@overflow(wrap)
+priv fn sf_make_uuid(counter: u64) -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns.to_u64()
+    let mono = std.sys.Clock.now()
+    let a = std.sync.next_unique_id()
+    let b = counter
+    let seed = a ^ (b * 0x9E3779B97F4A7C15u64) ^ wall ^ (mono * 0xD1B54A32D192ED03u64)
+    let x = seed + 0x9E3779B97F4A7C15u64
+    let y = (x ^ (x >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z = (y ^ (y >> 27u64)) * 0x94D049BB133111EBu64
+    let hi = z ^ (z >> 31u64)
+    let lo = (hi * 0x2545F4914F6CDD1Du64) ^ (b << 17u64) ^ mono
+    let bytes = std.bytes.Bytes.with_capacity(16u64)
+    for shift in [56u64, 48u64, 40u64, 32u64, 24u64, 16u64, 8u64, 0u64] {
+        bytes.push_byte((hi >> shift).to_u8())
+    }
+    for shift in [56u64, 48u64, 40u64, 32u64, 24u64, 16u64, 8u64, 0u64] {
+        bytes.push_byte((lo >> shift).to_u8())
+    }
+    let raw = bytes.into_vec()
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        let v = raw[i]
+        if i == 6u64 {
+            v = (v & 0x0Fu8) | 0x40u8
+        } else if i == 8u64 {
+            v = (v & 0x3Fu8) | 0x80u8
+        }
+        out.push_byte(std.enc.hex_digit_lower(v.to_u64() >> 4u64))
+        out.push_byte(std.enc.hex_digit_lower(v.to_u64() & 0x0Fu64))
+    }
+    out.into_str() ?? ""
+}

@@ -1,0 +1,240 @@
+/// Stateful Snowflake internal Session/Query protocol client.
+namespace fang.snowflake
+
+/// A stateful Snowflake session established via `/session/v1/login-request`.
+///
+/// Supports explicit transaction control (`begin`/`commit`/`rollback`) and
+/// sequential queries over `/queries/v1/query-request`. Consume with [[Session.close]].
+pub struct Session {
+    priv config: Config
+    priv endpoint: str
+    priv token: str
+    priv master_token: str
+    priv sequence_id: u64 = 0u64
+    priv request_counter: u64 = 0u64
+}
+
+priv fn sess_add_query(
+    mut out: std.bytes.Bytes,
+    sep: str,
+    name: str,
+    value: str,
+) -> str {
+    out.push_str(sep)
+    out.push_str(name)
+    out.push_byte('=')
+    out.push_str(sf_url_component(value))
+    "&"
+}
+
+/// Open an internal query session with `/session/v1/login-request`.
+///
+/// Supports `Auth.Password` (and `Auth.Emulator` only for loopback HTTP).
+pub fn Session.open(
+    move config: Config,
+) -> Session
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let endpoint = sf_validate_config(config)?
+    let user = ""
+    let password = ""
+    match config.auth {
+        .Password { user: u, password: p } => {
+            user = u.clone()
+            password = p.clone()
+        }
+        .Emulator { user: u, password: p, .. } => {
+            user = u.clone()
+            password = p.clone()
+        }
+        _ => fail fang.core.Error.new(.InvalidConfig, "Session supports Password or Emulator auth"),
+    }
+    let url_buf = std.bytes.Bytes.with_capacity(256u64)
+    url_buf.push_str("${endpoint}/session/v1/login-request")
+    let sep = "?"
+    if !config.database.is_empty() {
+        sep = sess_add_query(mut url_buf, sep, "databaseName", config.database)
+    }
+    if !config.schema.is_empty() {
+        sep = sess_add_query(mut url_buf, sep, "schemaName", config.schema)
+    }
+    if !config.warehouse.is_empty() {
+        sep = sess_add_query(mut url_buf, sep, "warehouse", config.warehouse)
+    }
+    if !config.role.is_empty() {
+        sep = sess_add_query(mut url_buf, sep, "roleName", config.role)
+    }
+    let url = url_buf.into_str() ?? "${endpoint}/session/v1/login-request"
+
+    let body_buf = std.bytes.Bytes.with_capacity(256u64)
+    body_buf.push_str("{\"data\":{\"ACCOUNT_NAME\":")
+    body_buf.push_str(sf_json_quote(config.account.trim()))
+    body_buf.push_str(",\"LOGIN_NAME\":")
+    body_buf.push_str(sf_json_quote(user))
+    body_buf.push_str(",\"PASSWORD\":")
+    body_buf.push_str(sf_json_quote(password))
+    body_buf.push_str(",\"AUTHENTICATOR\":\"SNOWFLAKE\",\"CLIENT_APP_ID\":\"fang.snowflake\",")
+    body_buf.push_str("\"SESSION_PARAMETERS\":{\"TIMEZONE\":\"UTC\",\"AUTOCOMMIT\":true}}}")
+
+    let headers: Vec<fang.tls.HttpHeader> = [
+        fang.tls.HttpHeader { name: "Accept", value: "application/json" },
+        fang.tls.HttpHeader { name: "Content-Type", value: "application/json" },
+        fang.tls.HttpHeader { name: "User-Agent", value: "fang-snowflake/0.1.0" },
+    ]
+    let resp = sf_http_request(
+        .Post,
+        url,
+        headers,
+        std.bytes.of_str(body_buf.into_str() ?? "{}"),
+        config.ca_pem,
+        config.allow_insecure_loopback_http,
+        config.limits,
+    )?
+    if resp.status != 200u16 {
+        fail sf_parse_login_error(resp.status, resp.body, config.auth)
+    }
+    let success = match sf_session_success(resp.body) {
+        .Some(v) => v,
+        .None => fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake login response"),
+    }
+    if !success {
+        fail sf_parse_login_error(resp.status, resp.body, config.auth)
+    }
+    let tokens = sf_parse_login_tokens(resp.body)?
+    let (token, master_token) = tokens
+    Session {
+        config,
+        endpoint,
+        token,
+        master_token,
+        sequence_id: 0u64,
+        request_counter: 0u64,
+    }
+}
+
+priv fn sess_query_impl(
+    mut s: Session,
+    statement: str,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let req_id = sf_make_uuid(s.request_counter)
+    s.request_counter += 1u64
+    let seq = s.sequence_id
+    s.sequence_id += 1u64
+    let url = "${s.endpoint}/queries/v1/query-request?requestId=${req_id}&request_guid=${req_id}"
+
+    let body_buf = std.bytes.Bytes.with_capacity(statement.len() + 128u64)
+    body_buf.push_str("{\"sqlText\":")
+    body_buf.push_str(sf_json_quote(statement))
+    body_buf.push_str(",\"asyncExec\":false,\"sequenceId\":")
+    body_buf.push_u64(seq)
+    body_buf.push_str(",\"describeOnly\":false}")
+
+    let headers: Vec<fang.tls.HttpHeader> = [
+        fang.tls.HttpHeader { name: "Accept", value: "application/json" },
+        fang.tls.HttpHeader { name: "Content-Type", value: "application/json" },
+        fang.tls.HttpHeader { name: "User-Agent", value: "fang-snowflake/0.1.0" },
+        fang.tls.HttpHeader {
+            name: "Authorization",
+            value: "Snowflake Token=\"${s.token}\"",
+        },
+    ]
+    let resp = sf_http_request(
+        .Post,
+        url,
+        headers,
+        std.bytes.of_str(body_buf.into_str() ?? "{}"),
+        s.config.ca_pem,
+        s.config.allow_insecure_loopback_http,
+        s.config.limits,
+    )?
+    if resp.status != 200u16 {
+        fail sf_parse_session_error(resp.status, resp.body, s.config.auth, s.token)
+    }
+    let success = match sf_session_success(resp.body) {
+        .Some(v) => v,
+        .None => fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake session response"),
+    }
+    if !success {
+        fail sf_parse_session_error(200u16, resp.body, s.config.auth, s.token)
+    }
+    sf_decode_session_result(resp.body, s.config.limits)?
+}
+
+/// Run a query on the session and decode its typed result.
+pub fn Session.query(
+    mut s: Session,
+    statement: str,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    sess_query_impl(mut s, statement)?
+}
+
+/// Execute a statement on the session (alias of [[Session.query]]).
+pub fn Session.exec(
+    mut s: Session,
+    statement: str,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    sess_query_impl(mut s, statement)?
+}
+
+/// Begin an explicit transaction (`BEGIN`).
+pub fn Session.begin(
+    mut s: Session,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    sess_query_impl(mut s, "BEGIN")?
+}
+
+/// Commit the current transaction (`COMMIT`).
+pub fn Session.commit(
+    mut s: Session,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    sess_query_impl(mut s, "COMMIT")?
+}
+
+/// Roll back the current transaction (`ROLLBACK`).
+pub fn Session.rollback(
+    mut s: Session,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    sess_query_impl(mut s, "ROLLBACK")?
+}
+
+/// Best-effort logout (`POST /session/logout`); never fails.
+pub fn Session.close(
+    move s: Session,
+) needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let url = "${s.endpoint}/session/logout"
+    let headers: Vec<fang.tls.HttpHeader> = [
+        fang.tls.HttpHeader { name: "Accept", value: "application/json" },
+        fang.tls.HttpHeader { name: "Content-Type", value: "application/json" },
+        fang.tls.HttpHeader {
+            name: "Authorization",
+            value: "Snowflake Token=\"${s.token}\"",
+        },
+    ]
+    let ok = try {
+        let _ = sf_http_request(
+            .Post,
+            url,
+            headers,
+            std.bytes.of_str("{}"),
+            s.config.ca_pem,
+            s.config.allow_insecure_loopback_http,
+            s.config.limits,
+        )?
+        true
+    } catch {
+        fang.core.Error { .. } => false,
+    }
+    let _ = ok
+}

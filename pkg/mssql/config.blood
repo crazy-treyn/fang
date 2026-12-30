@@ -1,0 +1,217 @@
+/// Connection configuration, auth modes and fail-closed validation.
+namespace fang.mssql
+
+/// Authentication mode for a SQL Server or Fabric endpoint.
+///
+/// `Sql` sends an obfuscated SQL Server username/password in LOGIN7.
+/// `EntraToken` sends a pre-acquired Microsoft Entra access token over strict
+/// TDS 8.0 FEDAUTH and requires [[EncryptionMode.StrictTds8]].
+pub enum Auth {
+    Sql { user: str, password: str }
+    EntraToken { token: str }
+}
+
+/// Transport encryption policy. No mode silently downgrades to plaintext.
+///
+/// - `StrictTds8` establishes verified TLS 1.2+ with ALPN `tds/8.0` before
+///   any TDS bytes (including PRELOGIN).
+/// - `MandatoryTds74` performs cleartext PRELOGIN then requires full-session
+///   verified TLS; a server that refuses TLS fails the connection.
+/// - `OptionalTds74` negotiates TDS 7.x but still requires encrypted LOGIN7:
+///   servers selecting OFF/NOT_SUP or login-only TLS are refused, and LOGIN7
+///   is never sent in cleartext.
+@derive(Copy, Eq, Show)
+pub enum EncryptionMode {
+    StrictTds8
+    MandatoryTds74
+    OptionalTds74
+}
+
+/// SQL Server connection settings.
+///
+/// `ca_pem` is an explicit CA PEM bundle for private CAs; empty uses the
+/// system trust store. Certificate chain, SAN hostname, SNI and TLS 1.2+ are
+/// always verified.
+pub struct Config {
+    pub host: str
+    pub port: u16 = 1433u16
+    pub database: str = ""
+    pub auth: Auth
+    pub encryption: EncryptionMode = .MandatoryTds74
+    pub ca_pem: str = ""
+    pub app_name: str = "fang"
+    pub follow_routing: bool = true
+    pub max_redirects: u32 = 4u32
+    pub limits: fang.core.Limits = fang.core.Limits {}
+}
+
+priv fn has_control(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn valid_token_bytes(token: str) -> bool {
+    if token.len() == 0u64 || token.len() > 65_536u64 { return false }
+    for b in std.bytes.of_str(token) {
+        if b < 0x21u8 || b > 0x7Eu8 { return false }
+    }
+    true
+}
+
+/// Validate configuration before opening a transport. Messages never contain
+/// passwords or access tokens.
+pub fn Config.check(config: Config) fails { fang.core.Error } {
+    fang.core.Limits.check(config.limits)?
+    if config.host.len() == 0u64 || has_control(config.host) {
+        fail fang.core.Error.new(.InvalidConfig, "host must be non-empty without control characters")
+    }
+    if config.port == 0u16 {
+        fail fang.core.Error.new(.InvalidConfig, "port must be non-zero")
+    }
+    if has_control(config.database) {
+        fail fang.core.Error.new(.InvalidConfig, "database contains control characters")
+    }
+    if has_control(config.app_name) {
+        fail fang.core.Error.new(.InvalidConfig, "app_name contains control characters")
+    }
+    if std.bytes.of_str(config.ca_pem).len() > fang.tls.MAX_CA_BYTES {
+        fail fang.core.Error.new(.InvalidConfig, "CA PEM bundle exceeds 4 MiB")
+    }
+    match config.auth {
+        .Sql { user, password } => {
+            let _ = password
+            if user.len() == 0u64 || user.len() > 128u64 || has_control(user) {
+                fail fang.core.Error.new(.InvalidConfig, "SQL user must be 1..=128 bytes without control characters")
+            }
+            if config.encryption == .StrictTds8 {
+                // Strict TDS 8.0 supports SQL authentication too.
+                ()
+            }
+        }
+        .EntraToken { token } => {
+            if !valid_token_bytes(token) {
+                fail fang.core.Error.new(.InvalidConfig, "Entra access token must be non-empty printable ASCII")
+            }
+            if config.encryption != .StrictTds8 {
+                fail fang.core.Error.new(.InvalidConfig, "Entra token authentication requires StrictTds8")
+            }
+        }
+    }
+    if config.follow_routing && config.max_redirects == 0u32 {
+        // A zero limit is a valid explicit "no redirects" request, but then
+        // routing cannot be followed. Accept it and fail if the server asks.
+        ()
+    }
+}
+
+priv fn map_tls_error(e: fang.tls.Error) -> fang.core.Error {
+    let kind: fang.core.ErrorKind = match e.kind {
+        .Invalid => .InvalidConfig
+        .Dns => .Connect
+        .Connect => .Connect
+        .Timeout => .Timeout
+        .Tls => .Tls
+        .Protocol => .Protocol
+        .Closed => .Connect
+        .Io => .Connect
+        .Crypto => .Tls
+        .LimitExceeded => .LimitExceeded
+    }
+    fang.core.Error.new(kind, e.message)
+}
+
+priv fn map_prelogin_error(e: fang.tds.PreloginError) -> fang.core.Error {
+    let kind: fang.core.ErrorKind = match e.kind {
+        .InsecureClientEncryption
+        | .InsecureServerEncryption
+        | .UnsupportedClientCertificate
+        | .FedAuthRequestNotOne
+        | .MissingFedAuthRequired
+        | .UnexpectedNonce => .Tls,
+        _ => .Protocol,
+    }
+    fang.core.Error.new(kind, "TDS PRELOGIN validation failed")
+}
+
+priv fn map_login_reply_error(_e: fang.tds.LoginReplyError) -> fang.core.Error {
+    fang.core.Error.new(.Protocol, "invalid or unsupported TDS login reply")
+}
+
+priv fn map_login7_error(_e: fang.tds.Login7Error) -> fang.core.Error {
+    fang.core.Error.new(.InvalidConfig, "cannot encode TDS login record")
+}
+
+priv fn map_sql_batch_error(_e: fang.tds.SqlBatchError) -> fang.core.Error {
+    fang.core.Error.new(.LimitExceeded, "SQL batch exceeds configured protocol limits")
+}
+
+priv fn map_result_error(e: fang.tds.ResultError) -> fang.core.Error {
+    let kind: fang.core.ErrorKind = match e.kind {
+        .BadColumnLimit { .. }
+        | .BadRowLimit { .. }
+        | .BadValueLimit { .. }
+        | .BadInputLimit { .. } => .InvalidConfig,
+        .InputTooLarge { .. }
+        | .TooManyColumns { .. }
+        | .TooManyRows { .. }
+        | .TooManyResultSets { .. }
+        | .TooManyCells { .. }
+        | .ValueExceedsLimit { .. }
+        | .ValueExceedsColumn { .. } => .LimitExceeded,
+        _ => .Protocol,
+    }
+    if kind == .LimitExceeded {
+        fang.core.Error.new(kind, "TDS result exceeds configured limits")
+    } else {
+        fang.core.Error.new(kind, "invalid or unsupported TDS result stream")
+    }
+}
+
+priv fn server_error_to_core(e: fang.tds.ServerMessage, kind: fang.core.ErrorKind) -> fang.core.Error {
+    let code = e.number.to_i32()
+    let text = "SQL Server error ${e.number} (class ${e.class}, state ${e.state}): ${e.message}"
+    fang.core.Error.with_code(kind, code, text)
+}
+
+priv fn login_failure(reply: fang.tds.LoginReply) -> fang.core.Error {
+    if reply.errors.len() > 0u64 {
+        let e = reply.errors[0u64]
+        let text = "SQL Server login failed: ${e.message} (error ${e.number}, class ${e.class}, state ${e.state})"
+        fang.core.Error.with_code(.Auth, e.number.to_i32(), text)
+    } else {
+        fang.core.Error.new(.Auth, "SQL Server login failed")
+    }
+}
+
+priv fn scrub_secret_error(e: fang.core.Error, secret: str) -> fang.core.Error {
+    if secret.len() == 0u64 { return fang.core.Error.sanitized(e) }
+    let scrubbed = fang.core.Error {
+        kind: e.kind,
+        code: e.code,
+        sql_state: e.sql_state.clone(),
+        message: e.message.replace(secret, fang.core.REDACTED),
+        retryable: e.retryable,
+    }
+    fang.core.Error.sanitized(scrubbed)
+}
+
+priv fn scrub_auth_error(e: fang.core.Error, config: Config) -> fang.core.Error {
+    match config.auth {
+        .EntraToken { token } => scrub_secret_error(e, token),
+        .Sql { password, .. } => scrub_secret_error(e, password),
+    }
+}
+
+priv fn check_batch_errors(batch: fang.tds.ResultBatch) fails { fang.core.Error } {
+    if batch.errors.len() > 0u64 {
+        fail server_error_to_core(batch.errors[0u64], .Query)
+    }
+    if batch.done.len() > 0u64 {
+        let last = batch.done[batch.done.len() - 1u64]
+        if last.status.error || last.status.server_error || last.status.attention {
+            fail fang.core.Error.new(.Query, "SQL batch completed with an error status")
+        }
+    }
+}

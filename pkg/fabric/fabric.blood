@@ -1,0 +1,264 @@
+/// Microsoft Fabric Warehouse configuration, strict TDS 8.0 open, error
+/// classification, retry helper and T-SQL metadata/clone helpers.
+namespace fang.fabric
+
+/// Fabric Warehouse connection settings. The driver always uses strict
+/// TDS 8.0 with ALPN `tds/8.0` and an Entra access token; there is no option
+/// to downgrade TLS or use SQL authentication.
+///
+/// `warehouse` is sent as the LOGIN7 InitialCatalog so the session lands
+/// directly in the target warehouse (the May 2026 deterministic behavior and
+/// the only fully auditable connection mode). Use [[use_warehouse]] when a
+/// session must switch catalogs explicitly with `USE [Warehouse]`.
+pub struct Config {
+    pub host: str
+    pub port: u16 = 1433u16
+    pub warehouse: str
+    pub access_token: str
+    pub ca_pem: str = ""
+    pub app_name: str = "fang"
+    pub follow_routing: bool = true
+    pub limits: fang.core.Limits = fang.core.Limits {}
+}
+
+priv fn has_control(text: str) -> bool {
+    for b in std.bytes.of_str(text) {
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn valid_warehouse(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 1024u64 { return false }
+    if std.utf16.utf8_to_utf16(name).len() > 128u64 { return false }
+    for b in std.bytes.of_str(name) {
+        if b < 32u8 || b == 127u8 || b == ';' || b == '{' || b == '}' || b == '=' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_token(token: str) -> bool {
+    if token.len() == 0u64 || token.len() > 65_536u64 { return false }
+    for b in std.bytes.of_str(token) {
+        if b < 0x21u8 || b > 0x7Eu8 { return false }
+    }
+    true
+}
+
+priv fn mssql_config(config: Config) -> fang.mssql.Config {
+    fang.mssql.Config {
+        host: config.host.clone(),
+        port: config.port,
+        database: config.warehouse.clone(),
+        auth: fang.mssql.Auth.EntraToken { token: config.access_token.clone() },
+        encryption: .StrictTds8,
+        ca_pem: config.ca_pem.clone(),
+        app_name: config.app_name.clone(),
+        follow_routing: config.follow_routing,
+        max_redirects: 4u32,
+        limits: config.limits,
+    }
+}
+
+/// Validate Fabric configuration before any network work. Fail-closed: empty
+/// or malformed tokens and warehouses are refused and no error message ever
+/// contains the access token.
+pub fn Config.check(config: Config) fails { fang.core.Error } {
+    if !valid_warehouse(config.warehouse) {
+        fail fang.core.Error.new(.InvalidConfig, "Fabric warehouse must be a valid non-empty catalog name")
+    }
+    if !valid_token(config.access_token) {
+        fail fang.core.Error.new(.InvalidConfig, "Fabric access token must be non-empty printable ASCII")
+    }
+    let mssql = mssql_config(config)
+    mssql.check()?
+}
+
+priv fn scrub_token_error(e: fang.core.Error, token: str) -> fang.core.Error {
+    let message = if token.len() > 0u64 {
+        e.message.replace(token, fang.core.REDACTED)
+    } else {
+        e.message.clone()
+    }
+    let safe = fang.core.Error {
+        kind: e.kind,
+        code: e.code,
+        sql_state: e.sql_state.clone(),
+        message,
+        retryable: e.retryable,
+    }
+    fang.core.Error.sanitized(safe)
+}
+
+/// Open a Fabric Warehouse session using strict TDS 8.0 + Entra FEDAUTH.
+///
+/// ALPN `tds/8.0`, verified TLS 1.2+, and `EntraToken` are always enforced by
+/// construction. Gateway ENVCHANGE routing redirects are followed when
+/// `config.follow_routing` is true. Any token appearing in an error is
+/// replaced with `<redacted>`.
+pub fn open(config: Config) -> fang.mssql.Session
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    config.check()?
+    let token = config.access_token.clone()
+    let mssql = mssql_config(config)
+    fang.mssql.open(mssql) catch {
+        e => fail scrub_token_error(e, token),
+    }
+}
+
+/// Explicitly switch the current warehouse context with safely quoted
+/// `USE [Warehouse]` (May 2026 semantics when connected to `master`).
+pub fn use_warehouse(mut s: fang.mssql.Session, warehouse: str)
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    if !valid_warehouse(warehouse) {
+        fail fang.core.Error.new(.InvalidConfig, "Fabric warehouse must be a valid non-empty catalog name")
+    }
+    fang.mssql.use_database(mut s, warehouse)?
+}
+
+/// Classify a server error using Fabric Warehouse error numbers.
+///
+/// - 24556 / 24706: table-level snapshot write-write conflict (retryable)
+/// - 24804 / 6005 / 6008: gateway/capacity transient failure (retryable)
+/// - 15816: distributed-mode system+user query restriction (not retryable)
+pub fn classify_fabric_error(e: fang.core.Error) -> fang.core.Error {
+    let classified = match e.code {
+        24556i32 | 24706i32 => fang.core.Error {
+            kind: .Conflict,
+            code: e.code,
+            sql_state: e.sql_state.clone(),
+            message: e.message.clone(),
+            retryable: true,
+        }
+        24804i32 | 6005i32 | 6008i32 => fang.core.Error {
+            kind: .Transient,
+            code: e.code,
+            sql_state: e.sql_state.clone(),
+            message: e.message.clone(),
+            retryable: true,
+        }
+        15816i32 => fang.core.Error {
+            kind: .Unsupported,
+            code: e.code,
+            sql_state: e.sql_state.clone(),
+            message: e.message.clone(),
+            retryable: false,
+        }
+        _ => e,
+    }
+    fang.core.Error.sanitized(classified)
+}
+
+/// True when `name` is a safe non-empty T-SQL identifier component.
+priv fn valid_ident(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 1024u64 { return false }
+    if std.utf16.utf8_to_utf16(name).len() > 128u64 { return false }
+    !has_control(name)
+}
+
+priv fn valid_clone_timestamp(ts: str) -> bool {
+    if ts.len() < 10u64 || ts.len() > 64u64 { return false }
+    let b = std.bytes.of_str(ts)
+    if b[4u64] != '-' || b[7u64] != '-' { return false }
+    for i in 0..10u64 {
+        if i == 4u64 || i == 7u64 { continue }
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    for i in 10u64..b.len() {
+        let c = b[i]
+        if !((c >= '0' && c <= '9') || c == '-' || c == ':' || c == '.' || c == 'T'
+            || c == 'Z' || c == '+' || c == ' ')
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Inputs for [[clone_table_sql]].
+pub struct CloneTableSpec {
+    pub target_schema: str
+    pub target_table: str
+    pub source_schema: str
+    pub source_table: str
+    pub at_timestamp: str = ""
+}
+
+/// Build a Fabric Warehouse `CREATE TABLE ... AS CLONE OF ...` statement.
+///
+/// When `at_timestamp` is non-empty it must be a bounded ISO-8601-like
+/// timestamp and is emitted as `AT '<timestamp>'`; quotes, semicolons and
+/// other injection characters are rejected.
+pub fn clone_table_sql(spec: CloneTableSpec) -> str fails { fang.core.Error } {
+    if !valid_ident(spec.target_schema) || !valid_ident(spec.target_table)
+        || !valid_ident(spec.source_schema) || !valid_ident(spec.source_table)
+    {
+        fail fang.core.Error.new(.InvalidConfig, "clone table identifiers must be non-empty safe names")
+    }
+    let target = "${fang.mssql.quote_ident(spec.target_schema)}.${fang.mssql.quote_ident(spec.target_table)}"
+    let source = "${fang.mssql.quote_ident(spec.source_schema)}.${fang.mssql.quote_ident(spec.source_table)}"
+    if spec.at_timestamp.len() == 0u64 {
+        "CREATE TABLE $target AS CLONE OF $source"
+    } else {
+        if !valid_clone_timestamp(spec.at_timestamp) {
+            fail fang.core.Error.new(.InvalidConfig, "clone AT timestamp must be a safe ISO-8601-like value")
+        }
+        "CREATE TABLE $target AS CLONE OF $source AT '${spec.at_timestamp}'"
+    }
+}
+
+/// Build a single-catalog `INFORMATION_SCHEMA.COLUMNS` metadata query for a
+/// schema and table. Avoids cross-catalog joins/functions that trigger Fabric
+/// distributed-mode error 15816.
+pub fn list_columns_sql(schema: str, table: str) -> str {
+    let escaped_schema = schema.replace("'", "''")
+    let escaped_table = table.replace("'", "''")
+    "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION, ORDINAL_POSITION FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = N'$escaped_schema' AND TABLE_NAME = N'$escaped_table' ORDER BY ORDINAL_POSITION"
+}
+
+/// Execute a single autocommit DML/DDL statement with bounded exponential
+/// backoff retries for Fabric retryable Conflict/Transient errors (codes
+/// 24556, 24706, 24804, 6005, 6008). Non-retryable errors fail immediately.
+///
+/// This helper is ONLY for single autocommit statements. If the session is
+/// already inside an explicit transaction, it never retries the statement:
+/// conflicts are returned classified as `.Conflict` so the caller can retry
+/// the entire transaction from `BEGIN`. Never retry a statement inside a
+/// transaction or after a protocol error (which poisons the session).
+pub fn exec_with_retry(mut s: fang.mssql.Session, sql: str, max_retries: u32) -> u64
+    needs { fang.tls.FangTls, std.sys.Clock }
+    fails { fang.core.Error } {
+    let allow_retry = !fang.mssql.in_transaction(s)
+    let attempt: u32 = 0u32
+    loop {
+        let outcome: Result<u64, fang.core.Error> = try {
+            let count = fang.mssql.exec(mut s, sql)?
+            let ok: Result<u64, fang.core.Error> = .Ok(count)
+            ok
+        } catch {
+            e => .Err(classify_fabric_error(e)),
+        }
+        match move outcome {
+            .Ok(count) => return count,
+            .Err(problem) => {
+                let retryable_fabric = problem.retryable
+                    && (problem.kind == .Conflict || problem.kind == .Transient)
+                if allow_retry && retryable_fabric && attempt < max_retries
+                    && !fang.mssql.in_transaction(s)
+                {
+                    let exp = std.num.min(attempt, 5u32).to_u64()
+                    let factor = 1u64 << exp
+                    let delay_ms = (50u64 * factor).to_i64()
+                    std.time.sleep(std.time.millis(delay_ms))
+                    attempt += 1u32
+                } else {
+                    fail problem
+                }
+            }
+        }
+    }
+}

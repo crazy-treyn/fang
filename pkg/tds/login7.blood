@@ -96,7 +96,7 @@ pub struct Login7Options {
 /// Fields needed to build a TDS 7.4 SQL Server authentication LOGIN7 record.
 /// Defaults are deterministic synthetic values; the neutral client name is
 /// `"fang"`.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct SqlLogin7Options {
     pub packet_size: u32 = 4_096
     pub client_prog_ver: u32 = 0x0600_0000

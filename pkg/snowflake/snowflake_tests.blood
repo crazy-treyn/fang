@@ -1,0 +1,889 @@
+namespace fang.snowflake
+
+priv fn st_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("testdata/$name") catch {
+        std.sys.IoError { .. } => std.sys.Fs.read("pkg/snowflake/testdata/$name")?,
+    }
+}
+
+priv struct StTestEnv {
+    port: u16
+    client_raws: Vec<i32>
+    server_raws: Vec<i32>
+}
+
+priv struct StTestNetState {
+    port: u16
+    fds: Vec<i32>
+}
+
+priv fn st_test_net_state(port: u16, fds: Vec<i32>) -> std.sync.Mutex<StTestNetState> {
+    std.sync.Mutex.new(StTestNetState { port, fds: fds.clone() })
+}
+
+/// Test-only loopback network layer returning pre-connected client sockets
+/// from a queue, so HTTP exchanges run over real loopback TCP without threads.
+priv layer StTestNet(move port: u16, move fds: Vec<i32>): std.sys.Net needs { std.sys.Net } {
+    let state: std.sync.Mutex<StTestNetState> = st_test_net_state(port, fds)
+
+    fn connect(
+        addr: std.sys.SocketAddr,
+        timeout: std.Option<std.os.Timespec>,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        if addr.port() == port {
+            let raw = state.with { mut s =>
+                s.fds.pop() ?? -1i32
+            }
+            if raw < 0i32 {
+                fail std.sys.IoError {
+                    kind: .Other { code: 0i32 },
+                    path: "test loopback connection queue is empty",
+                }
+            }
+            return std.os.from_raw(raw)
+        }
+        std.sys.Net.connect(addr, timeout)?
+    }
+    ..
+}
+
+priv fn st_http_response(status: u16, body: str) -> str {
+    let reason = match status {
+        200u16 => "OK"
+        202u16 => "Accepted"
+        401u16 => "Unauthorized"
+        422u16 => "Unprocessable Content"
+        429u16 => "Too Many Requests"
+        500u16 => "Internal Server Error"
+        _ => "Status"
+    }
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn st_make_pair(
+    listener: std.os.Fd,
+    port: u16,
+) -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let accepted = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move client)
+            fail e
+        },
+    }
+    (client, accepted)
+}
+
+priv fn st_test_env_bytes(responses: Vec<Vec<u8>>) -> StTestEnv needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port_res: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.local_port(listener)?
+    }
+    let port = match port_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let client_raws: Vec<i32> = []
+    let server_raws: Vec<i32> = []
+    let n = responses.len()
+    let i: u64 = 0
+    while i < n {
+        let resp = responses[n - 1u64 - i].clone()
+        let (client, server) = try {
+            st_make_pair(listener, port)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        try {
+            std.sys.Net.send(server, resp.view_of())?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move server)
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        client_raws.push(std.os.into_raw(move client))
+        server_raws.push(std.os.into_raw(move server))
+        i += 1u64
+    }
+    std.sys.Net.close_quiet(move listener)
+    StTestEnv { port, client_raws, server_raws }
+}
+
+priv fn st_test_env(responses: Vec<str>) -> StTestEnv needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw: Vec<Vec<u8>> = []
+    for resp in responses {
+        raw.push(std.bytes.of_str(resp))
+    }
+    st_test_env_bytes(raw)?
+}
+
+priv fn st_http_response_gzip(status: u16, body: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(body)
+    let gz = std.compress.gzip.compress(raw.view_of())
+    let head = "HTTP/1.1 $status OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: ${gz.len()}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(head.len() + gz.len())
+    out.push_str(head)
+    out.push_bytes(gz.view_of())
+    out.into_vec()
+}
+
+/// Read every request from the server side and close the server sockets.
+priv fn st_capture_requests(env: StTestEnv) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    let n = env.server_raws.len()
+    let i: u64 = 0
+    while i < n {
+        // Responses were queued in reverse, so chronological request i is server_raws[n - 1 - i].
+        let raw = env.server_raws[n - 1u64 - i]
+        let fd = std.os.from_raw(raw)
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            let got = try {
+                std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0u64 {
+                break
+            }
+        }
+        let text = std.text.from_utf8_slice(buf.view_of()) ?? ""
+        if !text.is_empty() {
+            out.push(text)
+        }
+        std.sys.Net.close_quiet(move fd)
+        i += 1u64
+    }
+    out
+}
+
+const ST_SQL_TYPED: str = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"Statement executed successfully.\",\"statementHandle\":\"h-typed-1\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":1,\"rowType\":[{\"name\":\"N\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0},{\"name\":\"F\",\"type\":\"real\",\"nullable\":true},{\"name\":\"T\",\"type\":\"text\",\"nullable\":true},{\"name\":\"B\",\"type\":\"boolean\",\"nullable\":true},{\"name\":\"D\",\"type\":\"date\",\"nullable\":true},{\"name\":\"DI\",\"type\":\"date\",\"nullable\":true},{\"name\":\"TS\",\"type\":\"timestamp_ntz\",\"nullable\":true,\"scale\":9},{\"name\":\"TSTZ\",\"type\":\"timestamp_tz\",\"nullable\":true,\"scale\":9},{\"name\":\"TSFRAC\",\"type\":\"timestamp_ntz\",\"nullable\":true,\"scale\":9},{\"name\":\"TSISO\",\"type\":\"timestamp_ntz\",\"nullable\":true,\"scale\":9},{\"name\":\"BIN\",\"type\":\"binary\",\"nullable\":true},{\"name\":\"DEC\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":3},{\"name\":\"NUL\",\"type\":\"text\",\"nullable\":true}],\"partitionInfo\":[{\"rowCount\":1}]},\"data\":[[\"1\",\"2.5\",\"abc\",\"true\",\"18262\",\"2024-01-02\",\"1611864000.000000000\",\"1611864000.000000000 960\",\"1611864000.123456789\",\"2024-01-02T03:04:05Z\",\"00FF\",\"123.450\",null]]}"
+
+const ST_SQL_SIMPLE: str = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"Statement executed successfully.\",\"statementHandle\":\"async-handle-1\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":1,\"rowType\":[{\"name\":\"V\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}],\"partitionInfo\":[{\"rowCount\":1}]},\"data\":[[\"7\"]]}"
+
+const ST_SQL_202: str = "{\"code\":\"333333\",\"sqlState\":\"00000\",\"message\":\"Statement in progress.\",\"statementHandle\":\"async-handle-1\"}"
+
+const ST_SQL_422: str = "{\"code\":\"002003\",\"sqlState\":\"42S02\",\"message\":\"002003 (42S02): Catalog Error: Table with name NOPE does not exist!\"}"
+
+const ST_SQL_422_SECRET: str = "{\"code\":\"002003\",\"sqlState\":\"42S02\",\"message\":\"failure Authorization: Bearer pat_secret_123 and raw pat_secret_123\"}"
+
+const ST_SQL_401: str = "{\"code\":\"390146\",\"message\":\"Bearer token is missing in the HTTP request authorization header.\"}"
+
+const ST_SQL_429: str = "{\"code\":\"390999\",\"message\":\"Too many requests\"}"
+
+const ST_SQL_500: str = "{\"code\":\"390500\",\"message\":\"Internal error\"}"
+
+const ST_SQL_PART1: str = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"Statement executed successfully.\",\"statementHandle\":\"part-handle-1\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":2,\"rowType\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}],\"partitionInfo\":[{\"rowCount\":1},{\"rowCount\":1}]},\"data\":[[\"1\"]]}"
+
+const ST_SQL_PART2: str = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"Statement executed successfully.\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":1,\"rowType\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}]},\"data\":[[\"2\"]]}"
+
+const ST_CANCEL_OK: str = "{\"success\":true,\"data\":{\"message\":\"Statement cancelled\"}}"
+
+const ST_LOGIN_OK: str = "{\"data\":{\"token\":\"sess_tok_secret_abc\",\"masterToken\":\"sess_master_secret_xyz\",\"validityInSeconds\":3600,\"sessionId\":1},\"success\":true}"
+
+const ST_SESSION_OK: str = "{\"data\":{\"rowtype\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0},{\"name\":\"NAME\",\"type\":\"text\",\"nullable\":true}],\"total\":1,\"returned\":1,\"queryId\":\"q-handle-1\",\"rowset\":[[\"42\",\"hello\"]]},\"success\":true}"
+
+const ST_SESSION_ERR: str = "{\"data\":{\"errorCode\":\"002003\",\"sqlState\":\"42S02\"},\"code\":\"002003\",\"message\":\"Catalog Error: Table with name MISSING does not exist! token=sess_tok_secret_abc\",\"success\":false}"
+
+const ST_LOGIN_FAIL: str = "{\"code\":\"390100\",\"message\":\"Incorrect username or password password=pw_secret_789\",\"success\":false}"
+
+priv fn st_config(port: u16, auth_mode: u8) -> Config {
+    let auth: Auth = match auth_mode {
+        1u8 => Auth.ProgrammaticAccessToken { token: "pat_secret_123" }
+        2u8 => Auth.OAuthToken { token: "oauth_secret_456" }
+        3u8 => Auth.Password { user: "TEST", password: "pw_secret_789" }
+        _ => Auth.Emulator { token: "fake", user: "TEST", password: "test" },
+    }
+    Config {
+        account: "acme.corp",
+        database: "TESTDB",
+        schema: "PUBLIC",
+        warehouse: "WH",
+        role: "ROLE",
+        auth,
+        endpoint: "http://127.0.0.1:$port",
+        allow_insecure_loopback_http: true,
+    }
+}
+
+priv fn st_config_limits(port: u16, auth_mode: u8, limits: fang.core.Limits) -> Config {
+    let cfg = st_config(port, auth_mode)
+    cfg.limits = limits
+    cfg
+}
+
+priv fn st_open_client(port: u16, auth_mode: u8) -> SqlClient needs { fang.tls.FangTls } fails { fang.core.Error } {
+    SqlClient.open(move st_config(port, auth_mode))?
+}
+
+priv fn st_jwt_sub(account: str, key_pem: str) -> str
+    needs { fang.tls.FangTls, std.sys.Clock }
+    fails { fang.core.Error, std.Malformed, std.json.Bad } {
+    let token = key_pair_jwt(account, "user1", key_pem)?
+    let parts = token.split(".")
+    let payload_raw = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad)?
+    let root = std.json.Cursor.new(payload_raw)
+    root.str_or("sub", "")?
+}
+
+priv fn st_decode_session_err(body: str) -> fang.core.Error {
+    let raw = std.bytes.of_str(body)
+    let limits = fang.core.Limits {}
+    try {
+        let _ = sf_decode_session_result(raw.view_of(), limits)?
+        fang.core.Error.new(.Protocol, "expected session decode to fail")
+    } catch {
+        e => e,
+    }
+}
+
+test "JWT key-pair claims normalize account/user and verify RS256 signature" {
+    provide { fang.tls.FangTls, std.sys.Clock.Fixed, std.sys.SystemFs } {
+        let key = st_fixture("rs256_key.pem")?
+        let pub_key = st_fixture("rs256_pub.pem")?
+        let key_pem = std.text.from_utf8_slice(key.view_of())?
+        let _pub_pem = std.text.from_utf8_slice(pub_key.view_of())?
+        let token = key_pair_jwt("myorg-myacct", "test_user", key_pem)?
+        let parts = token.split(".")
+        assert parts.len() == 3u64
+
+        let header_raw = std.enc.base64_decode_vec(std.bytes.of_str(parts[0]), .UrlNoPad)?
+        let payload_raw = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad)?
+        let sig_raw = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad)?
+        let header_text = std.text.from_utf8(header_raw)?
+        let payload_text = std.text.from_utf8(payload_raw)?
+        assert header_text.contains("\"alg\":\"RS256\"")
+        assert payload_text.contains("\"iat\":0")
+        assert payload_text.contains("\"exp\":300")
+
+        let root = std.json.Cursor.new(payload_raw)
+        let iss = root.str_or("iss", "")?
+        let sub = root.str_or("sub", "")?
+        assert sub == "MYORG-MYACCT.TEST_USER"
+        let fp = fang.tls.rsa_public_key_sha256(key.view_of())?
+        let fp_b64 = std.enc.base64_str(fp.view_of(), .Standard)
+        assert iss == "MYORG-MYACCT.TEST_USER.SHA256:${fp_b64}"
+        assert root.i64_or("iat", -1i64)? == 0i64
+        assert root.i64_or("exp", -1i64)? == 300i64
+
+        let signing_input = "${parts[0]}.${parts[1]}"
+        let message = std.bytes.of_str(signing_input)
+        assert fang.tls.rs256_verify(pub_key.view_of(), message.view_of(), sig_raw.view_of())?
+    }
+}
+
+test "emulator auth is rejected on any non-loopback or non-opt-in endpoint" {
+    provide { fang.tls.FangTls } {
+        let remote = Config {
+            account: "acme",
+            auth: Auth.Emulator {},
+            endpoint: "https://example.snowflakecomputing.com",
+        }
+        let e1 = try {
+            let _ = SqlClient.open(move remote)?
+            fang.core.Error { kind: .Query, message: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e1.kind == .InvalidConfig
+
+        let no_opt_in = Config {
+            account: "acme",
+            auth: Auth.Emulator {},
+            endpoint: "http://127.0.0.1:64616",
+        }
+        let e2 = try {
+            let _ = SqlClient.open(move no_opt_in)?
+            fang.core.Error { kind: .Query, message: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e2.kind == .InvalidConfig
+
+        let remote_http = Config {
+            account: "acme",
+            auth: Auth.Emulator {},
+            endpoint: "http://example.com:64616",
+            allow_insecure_loopback_http: true,
+        }
+        let e3 = try {
+            let _ = SqlClient.open(move remote_http)?
+            fang.core.Error { kind: .Query, message: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e3.kind == .InvalidConfig
+
+        let https_loopback = Config {
+            account: "acme",
+            auth: Auth.Emulator {},
+            endpoint: "https://127.0.0.1:64616",
+            allow_insecure_loopback_http: true,
+        }
+        let e4 = try {
+            let _ = SqlClient.open(move https_loopback)?
+            fang.core.Error { kind: .Query, message: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e4.kind == .InvalidConfig
+
+        let password_remote = Config {
+            account: "acme",
+            auth: Auth.Password { user: "U", password: "secret-pass" },
+            endpoint: "https://example.snowflakecomputing.com",
+        }
+        let e5 = try {
+            let _ = SqlClient.open(move password_remote)?
+            fang.core.Error { kind: .Query, message: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert e5.kind == .InvalidConfig
+        assert !e5.message.contains("secret-pass")
+
+        let local = Config {
+            account: "acme",
+            auth: Auth.Emulator {},
+            endpoint: "http://localhost:64616",
+            allow_insecure_loopback_http: true,
+        }
+        let _client = SqlClient.open(move local)?
+    }
+}
+
+test "SQL API v2 loopback 200 decodes typed values and sends PAT headers" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push(st_http_response(200u16, ST_SQL_TYPED))
+        let env = st_test_env(responses)?
+        let client = st_open_client(env.port, 1u8)?
+        let client_raws = env.client_raws.clone()
+        let result = provide { StTestNet(env.port, move client_raws) } {
+            SqlClient.query(mut client, "SELECT typed")?
+        }
+        let reqs = st_capture_requests(env)
+        assert reqs.len() == 1u64
+        assert reqs[0].contains("POST /api/v2/statements?requestId=")
+        assert reqs[0].contains("Authorization: Bearer pat_secret_123")
+        assert reqs[0].contains("X-Snowflake-Authorization-Token-Type: PROGRAMMATIC_ACCESS_TOKEN")
+        assert reqs[0].contains("\"database\":\"TESTDB\"")
+        assert reqs[0].contains("\"schema\":\"PUBLIC\"")
+        assert reqs[0].contains("\"warehouse\":\"WH\"")
+        assert reqs[0].contains("\"role\":\"ROLE\"")
+        assert reqs[0].contains("\"resultSetMetaData\":{\"format\":\"jsonv2\"}")
+        assert !reqs[0].contains("\"parameters\"")
+
+        assert result.statement_handle == "h-typed-1"
+        assert result.total_rows == 1u64
+        assert result.columns.len() == 13u64
+        assert result.columns[0].name == "N"
+        assert result.columns[0].type_name == "fixed"
+        assert result.columns[0].precision == 38u8
+        assert result.columns[11].scale == 3u8
+        assert result.rows.len() == 1u64
+        let row = result.rows[0]
+        assert row[0] == fang.core.Value.I64(1i64)
+        assert row[1] == fang.core.Value.F64(2.5f64)
+        assert row[2] == fang.core.Value.Str("abc")
+        assert row[3] == fang.core.Value.Bool(true)
+        assert row[4] == fang.core.Value.Date("2020-01-01")
+        assert row[5] == fang.core.Value.Date("2024-01-02")
+        assert row[6] == fang.core.Value.Timestamp("2021-01-28T20:00:00Z")
+        assert row[7] == fang.core.Value.Timestamp("2021-01-28T20:00:00Z")
+        assert row[8] == fang.core.Value.Timestamp("2021-01-28T20:00:00.123456789Z")
+        assert row[9] == fang.core.Value.Timestamp("2024-01-02T03:04:05Z")
+        assert row[11] == fang.core.Value.Decimal("123.450")
+        assert row[12] == fang.core.Value.Null
+        match row[10] {
+            .Bytes(b) => assert b.len() == 2u64 && b[0] == 0u8 && b[1] == 255u8,
+            _ => assert false,
+        }
+    }
+}
+
+test "SQL API v2 loopback handles 202 polling, partitions and cancel" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+
+        // 202 async -> GET poll -> 200 result.
+        let r1: Vec<str> = []
+        r1.push(st_http_response(202u16, ST_SQL_202))
+        r1.push(st_http_response(200u16, ST_SQL_SIMPLE))
+        let env1 = st_test_env(r1)?
+        let client1 = st_open_client(env1.port, 0u8)?
+        let raws1 = env1.client_raws.clone()
+        let result1 = provide { StTestNet(env1.port, move raws1) } {
+            SqlClient.query(mut client1, "SELECT 7")?
+        }
+        let reqs1 = st_capture_requests(env1)
+        assert reqs1.len() == 2u64
+        assert reqs1[0].contains("POST /api/v2/statements?requestId=")
+        assert reqs1[1].contains("GET /api/v2/statements/async-handle-1")
+        assert result1.rows[0][0] == fang.core.Value.I64(7i64)
+
+        // Multi-partition fetch.
+        let r2: Vec<str> = []
+        r2.push(st_http_response(200u16, ST_SQL_PART1))
+        r2.push(st_http_response(200u16, ST_SQL_PART2))
+        let env2 = st_test_env(r2)?
+        let client2 = st_open_client(env2.port, 0u8)?
+        let raws2 = env2.client_raws.clone()
+        let result2 = provide { StTestNet(env2.port, move raws2) } {
+            SqlClient.query(mut client2, "SELECT id FROM p")?
+        }
+        let reqs2 = st_capture_requests(env2)
+        assert reqs2.len() == 2u64
+        assert reqs2[1].contains("GET /api/v2/statements/part-handle-1?partition=1")
+        assert result2.total_rows == 2u64
+        assert result2.rows.len() == 2u64
+        assert result2.rows[0][0] == fang.core.Value.I64(1i64)
+        assert result2.rows[1][0] == fang.core.Value.I64(2i64)
+
+        // Cancel endpoint.
+        let r3: Vec<str> = []
+        r3.push(st_http_response(200u16, ST_CANCEL_OK))
+        let env3 = st_test_env(r3)?
+        let client3 = st_open_client(env3.port, 0u8)?
+        let raws3 = env3.client_raws.clone()
+        provide { StTestNet(env3.port, move raws3) } {
+            SqlClient.cancel(mut client3, "handle-cancel")?
+        }
+        let reqs3 = st_capture_requests(env3)
+        assert reqs3.len() == 1u64
+        assert reqs3[0].contains("POST /api/v2/statements/handle-cancel/cancel")
+    }
+}
+
+test "SQL API v2 loopback maps 422/401/429/500 errors and redacts secrets" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push(st_http_response(422u16, ST_SQL_422))
+        responses.push(st_http_response(401u16, ST_SQL_401))
+        responses.push(st_http_response(429u16, ST_SQL_429))
+        responses.push(st_http_response(500u16, ST_SQL_500))
+        responses.push(st_http_response(422u16, ST_SQL_422_SECRET))
+        let env = st_test_env(responses)?
+        let client = st_open_client(env.port, 1u8)?
+        let client_raws = env.client_raws.clone()
+        provide { StTestNet(env.port, move client_raws) } {
+            let e422 = try {
+                let _ = SqlClient.query(mut client, "SELECT * FROM nope")?
+                fang.core.Error.new(.Protocol, "expected 422 failure")
+            } catch {
+                e => e,
+            }
+            assert e422.kind == .Query
+            assert e422.code == 2003i32
+            assert e422.sql_state == "42S02"
+            assert !e422.retryable
+            assert e422.message.contains("NOPE")
+
+            let e401 = try {
+                let _ = SqlClient.query(mut client, "SELECT 1")?
+                fang.core.Error.new(.Protocol, "expected 401")
+            } catch {
+                e => e,
+            }
+            assert e401.kind == .Auth
+            assert !e401.retryable
+
+            let e429 = try {
+                let _ = SqlClient.query(mut client, "SELECT 1")?
+                fang.core.Error.new(.Protocol, "expected 429")
+            } catch {
+                e => e,
+            }
+            assert e429.kind == .Transient
+            assert e429.retryable
+
+            let e500 = try {
+                let _ = SqlClient.query(mut client, "SELECT 1")?
+                fang.core.Error.new(.Protocol, "expected 500")
+            } catch {
+                e => e,
+            }
+            assert e500.kind == .Transient
+            assert e500.retryable
+
+            let e_secret = try {
+                let _ = SqlClient.query(mut client, "SELECT secret")?
+                fang.core.Error.new(.Protocol, "expected 422")
+            } catch {
+                e => e,
+            }
+            assert e_secret.kind == .Query
+            assert !e_secret.message.contains("pat_secret_123")
+            assert e_secret.message.contains("<redacted>")
+        }
+        let reqs = st_capture_requests(env)
+        assert reqs.len() == 5u64
+    }
+}
+
+test "internal session protocol loopback login, query, error and login failure" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+
+        // Login includes data.SESSION_PARAMETERS; query uses Snowflake Token header and decodes rowtype/rowset.
+        let r1: Vec<str> = []
+        r1.push(st_http_response(200u16, ST_LOGIN_OK))
+        r1.push(st_http_response(200u16, ST_SESSION_OK))
+        let env1 = st_test_env(r1)?
+        let cfg1 = st_config(env1.port, 3u8)
+        let raws1 = env1.client_raws.clone()
+        let result = provide { StTestNet(env1.port, move raws1) } {
+            let session = Session.open(move cfg1)?
+            let res = Session.query(mut session, "SELECT id, name FROM t")?
+            Session.close(move session)
+            res
+        }
+        let reqs1 = st_capture_requests(env1)
+        assert reqs1.len() == 2u64
+        assert reqs1[0].contains("POST /session/v1/login-request?")
+        assert reqs1[0].contains("databaseName=TESTDB")
+        assert reqs1[0].contains("schemaName=PUBLIC")
+        assert reqs1[0].contains("warehouse=WH")
+        assert reqs1[0].contains("roleName=ROLE")
+        assert reqs1[0].contains("\"SESSION_PARAMETERS\":{\"TIMEZONE\":\"UTC\",\"AUTOCOMMIT\":true}")
+        assert reqs1[0].contains("\"PASSWORD\":\"pw_secret_789\"")
+        assert reqs1[1].contains("POST /queries/v1/query-request?requestId=")
+        assert reqs1[1].contains("&request_guid=")
+        assert reqs1[1].contains("Authorization: Snowflake Token=\"sess_tok_secret_abc\"")
+        assert reqs1[1].contains("\"asyncExec\":false")
+        assert reqs1[1].contains("\"sequenceId\":0")
+        assert result.statement_handle == "q-handle-1"
+        assert result.total_rows == 1u64
+        assert result.columns.len() == 2u64
+        assert result.rows[0][0] == fang.core.Value.I64(42i64)
+        assert result.rows[0][1] == fang.core.Value.Str("hello")
+
+        // Session query error maps code/sqlState and redacts session token.
+        let r2: Vec<str> = []
+        r2.push(st_http_response(200u16, ST_LOGIN_OK))
+        r2.push(st_http_response(200u16, ST_SESSION_ERR))
+        let env2 = st_test_env(r2)?
+        let cfg2 = st_config(env2.port, 3u8)
+        let raws2 = env2.client_raws.clone()
+        let err = provide { StTestNet(env2.port, move raws2) } {
+            let session = Session.open(move cfg2)?
+            let query_err = try {
+                let _ = Session.query(mut session, "SELECT * FROM missing")?
+                fang.core.Error.new(.Protocol, "expected session query error")
+            } catch {
+                e => e,
+            }
+            Session.close(move session)
+            query_err
+        }
+        let _reqs2 = st_capture_requests(env2)
+        assert err.kind == .Query
+        assert err.code == 2003i32
+        assert err.sql_state == "42S02"
+        assert !err.message.contains("sess_tok_secret_abc")
+        assert err.message.contains("MISSING")
+
+        // Login failure maps to Auth and redacts password.
+        let r3: Vec<str> = []
+        r3.push(st_http_response(200u16, ST_LOGIN_FAIL))
+        let env3 = st_test_env(r3)?
+        let cfg3 = st_config(env3.port, 3u8)
+        let raws3 = env3.client_raws.clone()
+        let login_err = provide { StTestNet(env3.port, move raws3) } {
+            try {
+                let _ = Session.open(move cfg3)?
+                fang.core.Error.new(.Protocol, "expected login failure")
+            } catch {
+                e => e,
+            }
+        }
+        let _reqs3 = st_capture_requests(env3)
+        assert login_err.kind == .Auth
+        assert !login_err.message.contains("pw_secret_789")
+    }
+}
+
+test "helpers quote identifiers and build commit-time SQL" {
+    assert quote_ident("plain") == "\"plain\""
+    assert quote_ident("a\"b") == "\"a\"\"b\""
+    assert change_commit_time_sql("DB.SCHEMA.T") == "SELECT SYSTEM$$LAST_CHANGE_COMMIT_TIME('DB.SCHEMA.T')"
+    assert change_commit_time_sql("T'X") == "SELECT SYSTEM$$LAST_CHANGE_COMMIT_TIME('T''X')"
+    let evil = "x\\') , (select current_user()) --"
+    let sql = change_commit_time_sql(evil)
+    assert sql == "SELECT SYSTEM$$LAST_CHANGE_COMMIT_TIME('x\\\\'') , (select current_user()) --')"
+    assert !sql.contains("x\\')")
+    assert sql.ends_with("--')")
+}
+
+test "key-pair JWT account normalization and hostile account rejection" {
+    provide { fang.tls.FangTls, std.sys.Clock.Fixed, std.sys.SystemFs } {
+        let key = st_fixture("rs256_key.pem")?
+        let key_pem = std.text.from_utf8_slice(key.view_of())?
+        assert st_jwt_sub("xy12345.us-east-1", key_pem)? == "XY12345.USER1"
+        assert st_jwt_sub("xy12345.us-east-1.aws", key_pem)? == "XY12345.USER1"
+        assert st_jwt_sub("myorg-myacct", key_pem)? == "MYORG-MYACCT.USER1"
+        assert st_jwt_sub("acme.corp", key_pem)? == "ACME.USER1"
+
+        let bad = try {
+            let _ = key_pair_jwt("evil.example/", "user1", key_pem)?
+            fang.core.Error.new(.Protocol, "expected rejection")
+        } catch {
+            e => e,
+        }
+        assert bad.kind == .InvalidConfig
+
+        let bad_dots = try {
+            let _ = key_pair_jwt("a..b", "user1", key_pem)?
+            fang.core.Error.new(.Protocol, "expected rejection")
+        } catch {
+            e => e,
+        }
+        assert bad_dots.kind == .InvalidConfig
+
+        let bad_cfg = Config {
+            account: "evil.example/",
+            auth: Auth.Emulator {},
+            endpoint: "http://127.0.0.1:64616",
+            allow_insecure_loopback_http: true,
+        }
+        let cfg_err = try {
+            let _ = SqlClient.open(move bad_cfg)?
+            fang.core.Error { kind: .Query, message: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert cfg_err.kind == .InvalidConfig
+
+        let bad_jwt_cfg = Config {
+            account: "acme",
+            auth: Auth.KeyPairJwt {
+                account: "evil.example/",
+                user: "U",
+                private_key_pem: "x",
+            },
+            endpoint: "http://127.0.0.1:64616",
+            allow_insecure_loopback_http: true,
+        }
+        let jwt_cfg_err = try {
+            let _ = SqlClient.open(move bad_jwt_cfg)?
+            fang.core.Error { kind: .Query, message: "unexpected" }
+        } catch {
+            e => e,
+        }
+        assert jwt_cfg_err.kind == .InvalidConfig
+    }
+}
+
+test "Session incomplete results fail closed for chunks, Arrow, progress and total mismatch" {
+    let chunks = st_decode_session_err(
+        "{\"data\":{\"rowtype\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}],\"total\":100000,\"returned\":1,\"queryId\":\"q1\",\"rowset\":[[\"1\"]],\"chunks\":[{\"url\":\"s3://bucket/chunk1\"}]},\"success\":true}",
+    )
+    assert chunks.kind == .Unsupported
+    assert chunks.message.contains("chunk")
+
+    let arrow = st_decode_session_err(
+        "{\"data\":{\"queryId\":\"q2\",\"queryResultFormat\":\"arrow\",\"rowsetBase64\":\"AAAA\",\"total\":1},\"success\":true}",
+    )
+    assert arrow.kind == .Unsupported
+
+    let progress = st_decode_session_err(
+        "{\"code\":\"333334\",\"message\":\"Statement in progress.\",\"data\":{\"queryId\":\"q3\",\"getResultUrl\":\"/queries/q3/result\"},\"success\":true}",
+    )
+    assert progress.kind == .Unsupported
+
+    let mismatch = st_decode_session_err(
+        "{\"data\":{\"rowtype\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}],\"total\":100000,\"returned\":1,\"queryId\":\"q4\",\"rowset\":[[\"1\"]]},\"success\":true}",
+    )
+    assert mismatch.kind == .Protocol
+    assert mismatch.message.contains("100000")
+
+    let ok = st_decode_session_err("{\"data\":{\"queryId\":\"q5\",\"total\":0},\"success\":true}")
+    assert ok.kind == .Protocol
+    assert ok.message.contains("expected session decode to fail")
+}
+
+test "Snowflake wire dates and timestamps convert to canonical ISO-8601" {
+    assert (resp_iso_date("18262") ?? "") == "2020-01-01"
+    assert (resp_iso_date("2024-01-02") ?? "") == "2024-01-02"
+    assert (resp_iso_date("0") ?? "") == "1970-01-01"
+    assert (resp_iso_timestamp("1611864000.000000000") ?? "") == "2021-01-28T20:00:00Z"
+    assert (resp_iso_timestamp("1611864000.000000000 960") ?? "") == "2021-01-28T20:00:00Z"
+    assert (resp_iso_timestamp("1611864000.123456789") ?? "") == "2021-01-28T20:00:00.123456789Z"
+    assert (resp_iso_timestamp("-1.500000000") ?? "") == "1969-12-31T23:59:58.5Z"
+    assert (resp_iso_timestamp("-0.500000000 960") ?? "") == "1969-12-31T23:59:59.5Z"
+    assert (resp_iso_timestamp("2024-01-02T03:04:05Z") ?? "") == "2024-01-02T03:04:05Z"
+}
+
+test "gzip-encoded response bodies fail closed until transport decodes them" {
+    let raw = std.bytes.of_str("{\"data\":[]}")
+    let gz = std.compress.gzip.compress(raw.view_of())
+    assert gz.len() > 2u64
+    assert gz[0] == 0x1Fu8 && gz[1] == 0x8Bu8
+    let err = try {
+        sf_reject_gzip_body(gz.view_of())?
+        fang.core.Error.new(.Protocol, "expected gzip rejection")
+    } catch {
+        e => e,
+    }
+    assert err.kind == .Protocol
+    assert err.message.contains("gzip")
+    sf_reject_gzip_body(raw.view_of())?
+}
+
+test "SQL API v2 handles a real gzipped partition response through fang.tls" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let responses: Vec<Vec<u8>> = []
+        responses.push(std.bytes.of_str(st_http_response(200u16, ST_SQL_PART1)))
+        responses.push(st_http_response_gzip(200u16, ST_SQL_PART2))
+        let env = st_test_env_bytes(responses)?
+        let client = st_open_client(env.port, 0u8)?
+        let raws = env.client_raws.clone()
+        let result = provide { StTestNet(env.port, move raws) } {
+            SqlClient.query(mut client, "SELECT id FROM p")?
+        }
+        let reqs = st_capture_requests(env)
+        assert reqs.len() == 2u64
+        assert reqs[1].contains("partition=1")
+        assert result.rows.len() == 2u64
+        assert result.rows[0][0] == fang.core.Value.I64(1i64)
+        assert result.rows[1][0] == fang.core.Value.I64(2i64)
+    }
+}
+
+test "request ids are unique UUIDv4 values" {
+    provide { std.sys.Clock.Live } {
+        let a = sf_make_uuid(0u64)
+        let b = sf_make_uuid(1u64)
+        assert a.len() == 36u64
+        assert b.len() == 36u64
+        assert a != b
+        assert a.byte(8u64) == '-'
+        assert a.byte(14u64) == '4'
+        let variant = a.byte(19u64)
+        assert variant == '8' || variant == '9' || variant == 'a' || variant == 'b'
+    }
+}
+
+test "multi-partition SQL API enforces partition cap and incremental max_rows" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+
+        let r1: Vec<str> = []
+        r1.push(st_http_response(200u16, ST_SQL_PART1))
+        let env1 = st_test_env(r1)?
+        let cfg1 = st_config_limits(env1.port, 0u8, fang.core.Limits { max_rows: 1u64 })
+        let client1 = SqlClient.open(move cfg1)?
+        let raws1 = env1.client_raws.clone()
+        let cap_err = provide { StTestNet(env1.port, move raws1) } {
+            try {
+                let _ = SqlClient.query(mut client1, "SELECT id FROM p")?
+                fang.core.Error.new(.Protocol, "expected partition cap failure")
+            } catch {
+                e => e,
+            }
+        }
+        assert cap_err.kind == .LimitExceeded
+        let reqs1 = st_capture_requests(env1)
+        assert reqs1.len() == 1u64
+
+        let multi_meta = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"Statement executed successfully.\",\"statementHandle\":\"part3-handle\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":4,\"rowType\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}],\"partitionInfo\":[{\"rowCount\":1},{\"rowCount\":1},{\"rowCount\":2}]},\"data\":[[\"1\"]]}"
+        let part3_a = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"Statement executed successfully.\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":1,\"rowType\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}]},\"data\":[[\"2\"]]}"
+        let part3_b = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"Statement executed successfully.\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":2,\"rowType\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}]},\"data\":[[\"3\"],[\"4\"]]}"
+        let r2: Vec<str> = []
+        r2.push(st_http_response(200u16, multi_meta))
+        r2.push(st_http_response(200u16, part3_a))
+        r2.push(st_http_response(200u16, part3_b))
+        let env2 = st_test_env(r2)?
+        let cfg2 = st_config_limits(env2.port, 0u8, fang.core.Limits { max_rows: 3u64 })
+        let client2 = SqlClient.open(move cfg2)?
+        let raws2 = env2.client_raws.clone()
+        let limit_err = provide { StTestNet(env2.port, move raws2) } {
+            try {
+                let _ = SqlClient.query(mut client2, "SELECT id FROM p")?
+                fang.core.Error.new(.Protocol, "expected incremental max_rows failure")
+            } catch {
+                e => e,
+            }
+        }
+        assert limit_err.kind == .LimitExceeded
+        let reqs2 = st_capture_requests(env2)
+        assert reqs2.len() == 3u64
+        assert reqs2[1].contains("partition=1")
+        assert reqs2[2].contains("partition=2")
+    }
+}
+
+test "HTTP error scrubbing happens before 512-byte truncation" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let body_buf = std.bytes.Bytes.with_capacity(560u64)
+        for _i in 0..500u64 {
+            body_buf.push_byte('a')
+        }
+        body_buf.push_str(" pat_secret_123")
+        let body = body_buf.into_str() ?? ""
+        let responses: Vec<str> = []
+        responses.push(st_http_response(422u16, body))
+        let env = st_test_env(responses)?
+        let client = st_open_client(env.port, 1u8)?
+        let raws = env.client_raws.clone()
+        let err = provide { StTestNet(env.port, move raws) } {
+            try {
+                let _ = SqlClient.query(mut client, "SELECT 1")?
+                fang.core.Error.new(.Protocol, "expected 422")
+            } catch {
+                e => e,
+            }
+        }
+        let _reqs = st_capture_requests(env)
+        assert err.kind == .Query
+        assert !err.message.contains("pat_secret_123")
+        assert !err.message.contains("pat_sec")
+        assert err.message.len() <= 512u64
+    }
+}
+
+test "SQL API rejects numRows mismatch and Session rejects code 333333" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let short_sql = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"ok\",\"statementHandle\":\"h-short\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":9,\"rowType\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}]},\"data\":[[\"1\"],[\"2\"],[\"3\"]]}"
+        let r1: Vec<str> = []
+        r1.push(st_http_response(200u16, short_sql))
+        let env1 = st_test_env(r1)?
+        let client = st_open_client(env1.port, 0u8)?
+        let raws1 = env1.client_raws.clone()
+        let mismatch = provide { StTestNet(env1.port, move raws1) } {
+            try {
+                let _ = SqlClient.query(mut client, "SELECT id FROM t")?
+                fang.core.Error.new(.Query, "expected numRows mismatch")
+            } catch {
+                e => e,
+            }
+        }
+        let _reqs1 = st_capture_requests(env1)
+        assert mismatch.kind == .Protocol
+
+        let async_333333 = "{\"success\":true,\"code\":\"333333\",\"message\":\"running\",\"data\":{\"rowtype\":[],\"rowset\":[]}}"
+        let err333 = try {
+            let _ = sf_decode_session_result(std.bytes.of_str(async_333333).view_of(), fang.core.Limits {})?
+            fang.core.Error.new(.Query, "expected 333333 rejection")
+        } catch {
+            e => e,
+        }
+        assert err333.kind == .Unsupported
+    }
+}

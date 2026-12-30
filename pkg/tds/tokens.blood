@@ -70,12 +70,14 @@ pub enum EnvChangeValue {
 }
 
 /// One decoded ENVCHANGE token. `transaction_descriptor` is populated for
-/// Begin/Commit/Rollback transaction change types 8, 9 and 10.
+/// transaction change types 8, 9, 10, 11, 12 and 17; `transaction_clear` is
+/// true when the change ends/clears the active transaction.
 @derive(Eq, Show)
 pub struct EnvChange {
     pub change_type: u8
     pub value: EnvChangeValue
     pub transaction_descriptor: Option<u64> = .None
+    pub transaction_clear: bool = false
     pub packet_size: Option<u64> = .None
     pub route: Option<LoginRoute> = .None
 }
@@ -401,6 +403,7 @@ pub fn decode_envchange_token(
     let change_end = at + length
     let change_type = take_u8(src, mut at, change_end)?
     let mut_txn: Option<u64> = .None
+    let mut_clear = false
     let mut_packet: Option<u64> = .None
     let mut_route: Option<LoginRoute> = .None
     let value: EnvChangeValue = match change_type {
@@ -438,11 +441,30 @@ pub fn decode_envchange_token(
             }
             let desc = transaction_descriptor_of(old.view_of(), token_at)?
             mut_txn = .Some(desc)
+            mut_clear = true
             EnvChangeValue.Bytes { new, old }
         }
-        ENV_ENLIST_DTC | ENV_DEFECT_TRANSACTION | ENV_TRANSACTION_ENDED | ENV_RESET_CONNECTION_ACK => {
+        ENV_ENLIST_DTC | ENV_DEFECT_TRANSACTION | ENV_TRANSACTION_ENDED => {
             let new = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
             let old = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            if new.len() == 8u64 && old.len() == 0u64 {
+                mut_txn = .Some(transaction_descriptor_of(new.view_of(), token_at)?)
+                mut_clear = false
+            } else if new.len() == 0u64 && old.len() == 8u64 {
+                mut_txn = .Some(transaction_descriptor_of(old.view_of(), token_at)?)
+                mut_clear = true
+            } else {
+                fail TokenError { kind: .InvalidEnvChangeLength { change_type }, at: token_at }
+            }
+            EnvChangeValue.Bytes { new, old }
+        }
+        ENV_RESET_CONNECTION_ACK => {
+            let new = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            let old = read_b_varbyte(src, mut at, change_end, max_value_bytes)?
+            if new.len() != 0u64 || old.len() != 0u64 {
+                fail TokenError { kind: .InvalidEnvChangeLength { change_type }, at: token_at }
+            }
+            mut_clear = true
             EnvChangeValue.Bytes { new, old }
         }
         ENV_MIRRORING_PARTNER | ENV_USER_INSTANCE => {
@@ -478,6 +500,7 @@ pub fn decode_envchange_token(
             change_type,
             value,
             transaction_descriptor: mut_txn,
+            transaction_clear: mut_clear,
             packet_size: mut_packet,
             route: mut_route,
         },

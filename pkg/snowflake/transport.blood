@@ -1,0 +1,67 @@
+/// Shared HTTPS transport wiring and error classification for Snowflake clients.
+namespace fang.snowflake
+
+/// Map a fang.tls transport error into the shared fang.core taxonomy.
+priv fn sf_map_tls_error(e: fang.tls.Error) -> fang.core.Error {
+    let kind: fang.core.ErrorKind = match e.kind {
+        .Invalid => .InvalidConfig
+        .Dns | .Connect | .Closed | .Io => .Connect
+        .Timeout => .Timeout
+        .Tls | .Crypto => .Tls
+        .Protocol => .Protocol
+        .LimitExceeded => .LimitExceeded
+    }
+    fang.core.Error.new(kind, e.message)
+}
+
+/// Refuse any response body still carrying gzip magic; fang.tls must decode
+/// `Content-Encoding: gzip` before handing bytes to callers.
+priv fn sf_reject_gzip_body(body: [u8]) fails { fang.core.Error } {
+    if body.len() >= 2u64 && body[0] == 0x1Fu8 && body[1] == 0x8Bu8 {
+        fail fang.core.Error.new(
+            .Protocol,
+            "Snowflake HTTP response body is still gzip-compressed; transport must decode Content-Encoding: gzip",
+        )
+    }
+}
+
+/// Execute one bounded HTTPS/HTTP request through fang.tls.
+priv fn sf_http_request(
+    method: fang.tls.Method,
+    url: str,
+    move headers: Vec<fang.tls.HttpHeader>,
+    move body: Vec<u8>,
+    ca_pem: str,
+    allow_insecure_loopback_http: bool,
+    limits: fang.core.Limits,
+) -> fang.tls.HttpResponse
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let ca_bytes = std.bytes.of_str(ca_pem)
+    let resp = try {
+        fang.tls.https_request(
+            fang.tls.HttpRequest {
+                method,
+                url: url.clone(),
+                headers,
+                body,
+                connect_timeout_ms: limits.connect_timeout_ms,
+                io_timeout_ms: limits.io_timeout_ms,
+                max_response_bytes: limits.max_response_bytes,
+                allow_insecure_loopback_http,
+            },
+            ca_bytes.view_of(),
+        )?
+    } catch {
+        e => fail sf_map_tls_error(e),
+    }
+    sf_reject_gzip_body(resp.body.view_of())?
+    resp
+}
+
+/// Percent-encode one query-value component.
+priv fn sf_url_component(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, std.enc.PercentSet.Component)
+    out
+}

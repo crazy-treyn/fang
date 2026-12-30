@@ -1,0 +1,292 @@
+/// Stateless Snowflake SQL API v2 client.
+namespace fang.snowflake
+
+/// Stateless SQL API v2 client. One HTTP request (plus polling/partitions) per query.
+pub struct SqlClient {
+    priv config: Config
+    priv endpoint: str
+    priv request_counter: u64 = 0u64
+}
+
+/// Open and validate a SQL API v2 client without making a network request.
+pub fn SqlClient.open(move config: Config) -> SqlClient needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let endpoint = sf_validate_config(config)?
+    match config.auth {
+        .KeyPairJwt { private_key_pem, .. } => auth_validate_keypair(private_key_pem)?,
+        .Password { .. } => {
+            let loopback = sf_is_loopback_http(endpoint)?
+            if !loopback {
+                fail fang.core.Error.new(
+                    .InvalidConfig,
+                    "password auth is only supported for internal Session login or loopback SQL API testing",
+                )
+            }
+        }
+        _ => (),
+    }
+    SqlClient { config, endpoint, request_counter: 0u64 }
+}
+
+/// Alias for [[SqlClient.open]].
+pub fn SqlClient.new(move config: Config) -> SqlClient needs { fang.tls.FangTls } fails { fang.core.Error } {
+    SqlClient.open(move config)?
+}
+
+priv fn sql_build_body(statement: str, options: QueryOptions, config: Config) -> str {
+    let b = std.bytes.Bytes.with_capacity(statement.len() + 256u64)
+    b.push_str("{\"statement\":")
+    b.push_str(sf_json_quote(statement))
+    if !config.database.is_empty() {
+        b.push_str(",\"database\":")
+        b.push_str(sf_json_quote(config.database))
+    }
+    if !config.schema.is_empty() {
+        b.push_str(",\"schema\":")
+        b.push_str(sf_json_quote(config.schema))
+    }
+    if !config.warehouse.is_empty() {
+        b.push_str(",\"warehouse\":")
+        b.push_str(sf_json_quote(config.warehouse))
+    }
+    if !config.role.is_empty() {
+        b.push_str(",\"role\":")
+        b.push_str(sf_json_quote(config.role))
+    }
+    if options.timeout_seconds > 0u64 {
+        b.push_str(",\"timeout\":")
+        b.push_u64(options.timeout_seconds)
+    }
+    if !options.parameters.is_empty() {
+        b.push_str(",\"parameters\":")
+        b.push_str(options.parameters)
+    }
+    b.push_str(",\"resultSetMetaData\":{\"format\":\"jsonv2\"}}")
+    b.into_str() ?? ""
+}
+
+priv fn sql_headers(
+    config: Config,
+    endpoint: str,
+) -> Vec<fang.tls.HttpHeader> needs { fang.tls.FangTls, std.sys.Clock } fails { fang.core.Error } {
+    let headers: Vec<fang.tls.HttpHeader> = [
+        fang.tls.HttpHeader { name: "Accept", value: "application/json" },
+        fang.tls.HttpHeader { name: "Content-Type", value: "application/json" },
+        fang.tls.HttpHeader { name: "User-Agent", value: "fang-snowflake/0.1.0" },
+    ]
+    let auth = auth_sql_headers(config.auth)?
+    for h in move auth {
+        headers.push(h)
+    }
+    headers
+}
+
+priv fn sql_authorization_secret(headers: Vec<fang.tls.HttpHeader>) -> str {
+    for h in headers {
+        if h.name == "Authorization" && h.value.starts_with("Bearer ") {
+            return h.value[7u64..h.value.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn sql_decode_with_partitions(
+    mut c: SqlClient,
+    body: [u8],
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let decoded = sf_decode_sql_result(body, c.config.limits)?
+    let (result, partition_count, declared_num_rows) = decoded
+    if partition_count > MAX_PARTITIONS || partition_count > c.config.limits.max_rows {
+        fail fang.core.Error.new(
+            .LimitExceeded,
+            "SQL API result partition count exceeds configured limit",
+        )
+    }
+    if partition_count > 1u64 {
+        let handle = result.statement_handle.clone()
+        if handle.is_empty() {
+            fail fang.core.Error.new(.Protocol, "multi-partition SQL API response is missing statementHandle")
+        }
+        for p in 1..partition_count {
+            let url = "${c.endpoint}/api/v2/statements/${sf_url_component(handle)}?partition=$p"
+            let headers = sql_headers(c.config, c.endpoint)?
+            let secret = sql_authorization_secret(headers)
+            let resp = sf_http_request(
+                .Get,
+                url,
+                headers,
+                Vec.new(),
+                c.config.ca_pem,
+                c.config.allow_insecure_loopback_http,
+                c.config.limits,
+            )?
+            if resp.status != 200u16 {
+                fail sf_scrub_error_secret(
+                    sf_parse_http_error(resp.status, resp.body, c.config.auth),
+                    secret,
+                )
+            }
+            let page = sf_decode_sql_partition_rows(resp.body, result.columns, c.config.limits)?
+            if page.len() > c.config.limits.max_rows - result.rows.len() {
+                fail fang.core.Error.new(.LimitExceeded, "result row count exceeds configured limit")
+            }
+            for row in move page {
+                result.rows.push(row)
+            }
+        }
+    }
+    match declared_num_rows {
+        .Some(expected) => {
+            if result.rows.len() != expected {
+                fail fang.core.Error.new(
+                    .Protocol,
+                    "SQL API response returned ${result.rows.len()} rows but numRows is $expected",
+                )
+            }
+            result.total_rows = expected
+        },
+        .None => {
+            result.total_rows = result.rows.len()
+        },
+    }
+    result
+}
+
+priv fn sql_poll_statement(
+    mut c: SqlClient,
+    handle: str,
+    req_id: str,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let max_polls: u64 = if c.config.limits.io_timeout_ms < 200u64 {
+        1u64
+    } else if c.config.limits.io_timeout_ms / 200u64 > 600u64 {
+        600u64
+    } else {
+        c.config.limits.io_timeout_ms / 200u64
+    }
+    let encoded_handle = sf_url_component(handle)
+    loop (attempt: u64 = 0) {
+        if attempt >= max_polls {
+            fail fang.core.Error.new(.Timeout, "timed out waiting for Snowflake async statement")
+        }
+        if attempt > 0u64 {
+            std.time.sleep(std.time.millis(100))
+        }
+        let url = "${c.endpoint}/api/v2/statements/${encoded_handle}?requestId=${req_id}"
+        let headers = sql_headers(c.config, c.endpoint)?
+        let secret = sql_authorization_secret(headers)
+        let resp = sf_http_request(
+            .Get,
+            url,
+            headers,
+            Vec.new(),
+            c.config.ca_pem,
+            c.config.allow_insecure_loopback_http,
+            c.config.limits,
+        )?
+        if resp.status == 200u16 {
+            return sql_decode_with_partitions(mut c, resp.body)?
+        }
+        if resp.status == 202u16 {
+            continue(attempt + 1u64)
+        }
+        fail sf_scrub_error_secret(
+            sf_parse_http_error(resp.status, resp.body, c.config.auth),
+            secret,
+        )
+    }
+}
+
+/// Execute a statement via `POST /api/v2/statements`.
+pub fn SqlClient.query(
+    mut c: SqlClient,
+    statement: str,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    SqlClient.query_with(mut c, statement, QueryOptions {})?
+}
+
+/// Execute a statement with optional timeout/parameters.
+pub fn SqlClient.query_with(
+    mut c: SqlClient,
+    statement: str,
+    options: QueryOptions,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let req_id = sf_make_uuid(c.request_counter)
+    c.request_counter += 1u64
+    let url = "${c.endpoint}/api/v2/statements?requestId=${req_id}"
+    let body = sql_build_body(statement, options, c.config)
+    let headers = sql_headers(c.config, c.endpoint)?
+    let secret = sql_authorization_secret(headers)
+    let resp = sf_http_request(
+        .Post,
+        url,
+        headers,
+        std.bytes.of_str(body),
+        c.config.ca_pem,
+        c.config.allow_insecure_loopback_http,
+        c.config.limits,
+    )?
+    if resp.status == 200u16 {
+        return sql_decode_with_partitions(mut c, resp.body)?
+    }
+    if resp.status == 202u16 {
+        let handle = sf_extract_statement_handle(resp.body)
+        if handle.is_empty() {
+            fail fang.core.Error.new(.Protocol, "async SQL API response is missing statementHandle")
+        }
+        return sql_poll_statement(mut c, handle, req_id)?
+    }
+    fail sf_scrub_error_secret(
+        sf_parse_http_error(resp.status, resp.body, c.config.auth),
+        secret,
+    )
+}
+
+/// Execute a statement and return its result (alias of [[SqlClient.query]]).
+pub fn SqlClient.exec(
+    mut c: SqlClient,
+    statement: str,
+) -> QueryResult
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    SqlClient.query(mut c, statement)?
+}
+
+/// Cancel an in-flight statement via `POST /api/v2/statements/{handle}/cancel`.
+pub fn SqlClient.cancel(
+    mut c: SqlClient,
+    statement_handle: str,
+) -> ()
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let handle = statement_handle.trim()
+    if handle.is_empty() {
+        fail fang.core.Error.new(.InvalidConfig, "statement handle is empty")
+    }
+    let url = "${c.endpoint}/api/v2/statements/${sf_url_component(handle)}/cancel"
+    let headers = sql_headers(c.config, c.endpoint)?
+    let secret = sql_authorization_secret(headers)
+    let resp = sf_http_request(
+        .Post,
+        url,
+        headers,
+        std.bytes.of_str("{}"),
+        c.config.ca_pem,
+        c.config.allow_insecure_loopback_http,
+        c.config.limits,
+    )?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return
+    }
+    fail sf_scrub_error_secret(
+        sf_parse_http_error(resp.status, resp.body, c.config.auth),
+        secret,
+    )
+}

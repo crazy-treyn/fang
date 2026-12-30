@@ -1,0 +1,667 @@
+/// Linear TDS session, authentication, routing redirects and SQL execution.
+namespace fang.mssql
+
+/// An established, authenticated TDS session.
+///
+/// Linear: consume with [[Session.close]]. `query`/`exec`/transaction methods
+/// mutate the active transaction descriptor and negotiated packet size from
+/// server ENVCHANGE tokens.
+pub linear struct Session {
+    priv transport: Transport
+    priv packet_size: u64
+    priv txn_descriptor: u64
+    priv limits: fang.core.Limits
+    priv version: fang.tds.Version
+    priv poisoned: bool
+}
+
+priv linear enum EstablishOutcome {
+    Ready {
+        transport: Transport,
+        packet_size: u64,
+        txn_descriptor: u64,
+        database: str,
+    }
+    Redirect {
+        server: str,
+        port: u16,
+        database: Option<str>,
+    }
+}
+
+priv const DEFAULT_PACKET: u64 = 4096u64
+
+/// Quote a T-SQL identifier with brackets, doubling embedded `]`.
+pub fn quote_ident(name: str) -> str {
+    let escaped = name.replace("]", "]]")
+    "[$escaped]"
+}
+
+priv fn tls_options(config: Config) -> fang.tls.Options {
+    fang.tls.Options {
+        connect_timeout_ms: config.limits.connect_timeout_ms,
+        io_timeout_ms: config.limits.io_timeout_ms,
+    }
+}
+
+priv fn connect_tls_verified(
+    config: Config,
+    host: str,
+    port: u16,
+) -> fang.tls.Connection
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let options = tls_options(config)
+    let ca = std.bytes.of_str(config.ca_pem)
+    if ca.len() == 0u64 {
+        fang.tls.connect_tls(host, port, fang.tls.ALPN_TDS, options) catch {
+            e => fail map_tls_error(e),
+        }
+    } else {
+        fang.tls.connect_tls_with_ca(host, port, fang.tls.ALPN_TDS, ca.view_of(), options) catch {
+            e => fail map_tls_error(e),
+        }
+    }
+}
+
+priv fn upgrade_tls_verified(
+    move stream: fang.tls.TcpStream,
+    config: Config,
+    host: str,
+) -> fang.tls.Connection needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let options = tls_options(config)
+    let ca = std.bytes.of_str(config.ca_pem)
+    if ca.len() == 0u64 {
+        fang.tls.upgrade_to_tls(move stream, host, "", options) catch {
+            e => fail map_tls_error(e),
+        }
+    } else {
+        fang.tls.upgrade_to_tls_with_ca(move stream, host, "", ca.view_of(), options) catch {
+            e => fail map_tls_error(e),
+        }
+    }
+}
+
+priv fn encode_sql_login_payload(config: Config, host: str, database: str) -> Vec<u8> fails { fang.core.Error } {
+    match config.auth {
+        .Sql { user, password } => {
+            let options = fang.tds.SqlLogin7Options {
+                packet_size: DEFAULT_PACKET.to_u32(),
+                username: user.clone(),
+                password: password.clone(),
+                app_name: config.app_name.clone(),
+                server_name: host.clone(),
+                database: database.clone(),
+            }
+            fang.tds.encode_sql_login7(options) catch {
+                e => fail map_login7_error(e),
+            }
+        }
+        .EntraToken { .. } => fail fang.core.Error.new(.InvalidConfig, "Entra token auth cannot use SQL LOGIN7"),
+    }
+}
+
+priv fn encode_entra_login_payload(
+    config: Config,
+    host: str,
+    database: str,
+    session: fang.tds.FabricSession,
+) -> Vec<u8> fails { fang.core.Error } {
+    match config.auth {
+        .EntraToken { token } => {
+            let options = fang.tds.Login7Options {
+                packet_size: DEFAULT_PACKET.to_u32(),
+                app_name: config.app_name.clone(),
+                server_name: host.clone(),
+                database: database.clone(),
+            }
+            fang.tds.encode_fabric_login7(session, token, options) catch {
+                e => fail map_login7_error(e),
+            }
+        }
+        .Sql { .. } => fail fang.core.Error.new(.InvalidConfig, "SQL auth cannot use Fabric FEDAUTH LOGIN7"),
+    }
+}
+
+priv fn encode_request_payload(request: fang.tds.Request) -> Vec<u8> fails { fang.core.Error } {
+    fang.tds.encode_request(request) catch {
+        e => fail map_prelogin_error(e),
+    }
+}
+
+priv fn decode_prelogin_payload(payload: [u8]) -> fang.tds.Response fails { fang.core.Error } {
+    fang.tds.decode_response(payload) catch {
+        e => fail map_prelogin_error(e),
+    }
+}
+
+priv fn finish_login(
+    move transport: Transport,
+    config: Config,
+    database: str,
+    reply_payload: [u8],
+    require_fedauth: bool,
+) -> EstablishOutcome needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let expectations = fang.tds.LoginReplyExpectations {
+        client_nonce: .None,
+        require_fedauth,
+    }
+    let reply = fang.tds.login_reply_decode(reply_payload, config.limits, expectations) catch {
+        e => {
+            transport_close(move transport)
+            fail map_login_reply_error(e)
+        }
+    }
+    let packet_size = match reply.packet_size {
+        .Some(size) => size,
+        .None => DEFAULT_PACKET,
+    }
+    let txn_descriptor = reply.transaction_descriptor
+    let outcome = reply.outcome.clone()
+    match outcome {
+        .Authenticated => EstablishOutcome.Ready {
+            transport,
+            packet_size,
+            txn_descriptor,
+            database: database.clone(),
+        }
+        .Routing(route) => {
+            transport_close(move transport)
+            EstablishOutcome.Redirect {
+                server: route.server.clone(),
+                port: route.port,
+                database: route.database.clone(),
+            }
+        }
+        .Failed => {
+            let problem = scrub_auth_error(login_failure(reply), config)
+            transport_close(move transport)
+            fail problem
+        }
+    }
+}
+
+priv fn establish_tds74(
+    config: Config,
+    host: str,
+    port: u16,
+    database: str,
+) -> EstablishOutcome
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let policy: fang.tds.EncryptionPolicy = match config.encryption {
+        .MandatoryTds74 => .Mandatory,
+        .OptionalTds74 => .Optional,
+        .StrictTds8 => .Strict,
+    }
+    let stream = fang.tls.connect_tcp(host, port, tls_options(config)) catch {
+        e => fail map_tls_error(e),
+    }
+    let prelogin_result: Result<fang.tds.PreloginSession, fang.core.Error> = try {
+        let request = fang.tds.sql_auth_request(policy, fang.tds.CLIENT_VERSION, 0u32)
+        let request_payload = encode_request_payload(request)?
+        plain_send_frame(
+            mut stream,
+            .PreLogin,
+            request_payload.view_of(),
+            DEFAULT_PACKET,
+            .Tds74,
+            config.limits,
+        )?
+        let response_payload = plain_recv_message(mut stream, DEFAULT_PACKET, .Tds74, config.limits)?
+        let response = decode_prelogin_payload(response_payload.view_of())?
+        let validate_request = fang.tds.sql_auth_request(policy, fang.tds.CLIENT_VERSION, 0u32)
+        let session = fang.tds.validate_sql_prelogin(policy, validate_request, response) catch {
+            e => fail map_prelogin_error(e),
+        }
+        .Ok(session)
+    } catch {
+        e => .Err(e),
+    }
+    let prelogin = match move prelogin_result {
+        .Ok(session) => session,
+        .Err(e) => {
+            stream.close()
+            fail e
+        }
+    }
+    let transport: Transport = match prelogin.protection {
+        .FullSessionTls => {
+            let conn = upgrade_tls_verified(move stream, config, host)?
+            Transport.Tls(conn)
+        }
+        .NoTls => {
+            stream.close()
+            fail fang.core.Error.new(.Tls, "server refused TLS encryption; LOGIN7 is never sent in cleartext")
+        }
+        .LoginOnlyTls => {
+            stream.close()
+            fail fang.core.Error.new(.Tls, "login-only TLS is not supported; require full-session TLS encryption for LOGIN7")
+        }
+        .TlsBeforeTds => {
+            stream.close()
+            fail fang.core.Error.new(.Protocol, "unexpected TDS 8.0 protection on TDS 7.4 connection")
+        }
+    }
+    let login_payload = encode_sql_login_payload(config, host, database) catch {
+        e => {
+            transport_close(move transport)
+            fail e
+        }
+    }
+    let login_frame = encode_frame(
+        .Login7,
+        login_payload.view_of(),
+        DEFAULT_PACKET,
+        .Tds74,
+        config.limits,
+    ) catch {
+        e => {
+            transport_close(move transport)
+            fail e
+        }
+    }
+    let active = transport_write_keep(move transport, login_frame.view_of())?
+    let received = recv_message_keep(move active, DEFAULT_PACKET, .Tds74, config.limits)?
+    let RecvKeep { transport: ready, payload } = received
+    finish_login(move ready, config, database, payload.view_of(), false)?
+}
+
+priv fn establish_strict(
+    config: Config,
+    host: str,
+    port: u16,
+    database: str,
+) -> EstablishOutcome
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let is_entra = match config.auth {
+        .EntraToken { .. } => true,
+        .Sql { .. } => false,
+    }
+    let request_payload = if is_entra {
+        let request = fang.tds.fabric_entra_request(.Strict, fang.tds.CLIENT_VERSION, 0u32)
+        encode_request_payload(request)?
+    } else {
+        let request = fang.tds.sql_auth_request(.Strict, fang.tds.CLIENT_VERSION, 0u32)
+        encode_request_payload(request)?
+    }
+    let conn = connect_tls_verified(config, host, port)?
+    let initial = Transport.Tls(conn)
+    let active = send_frame_keep(
+        move initial,
+        .PreLogin,
+        request_payload.view_of(),
+        DEFAULT_PACKET,
+        .Tds80,
+        config.limits,
+    )?
+    let received = recv_message_keep(move active, DEFAULT_PACKET, .Tds80, config.limits)?
+    let RecvKeep { transport: after_prelogin, payload: response_payload } = received
+    let response = decode_prelogin_payload(response_payload.view_of()) catch {
+        e => {
+            transport_close(move after_prelogin)
+            fail e
+        }
+    }
+
+    if is_entra {
+        let validate_request = fang.tds.fabric_entra_request(.Strict, fang.tds.CLIENT_VERSION, 0u32)
+        let fabric_session = fang.tds.validate_fabric_entra(.Strict, validate_request, response) catch {
+            e => {
+                transport_close(move after_prelogin)
+                fail map_prelogin_error(e)
+            }
+        }
+        let login_payload = encode_entra_login_payload(config, host, database, fabric_session) catch {
+            e => {
+                transport_close(move after_prelogin)
+                fail e
+            }
+        }
+        let active2 = send_frame_keep(
+            move after_prelogin,
+            .Login7,
+            login_payload.view_of(),
+            DEFAULT_PACKET,
+            .Tds80,
+            config.limits,
+        )?
+        let received2 = recv_message_keep(move active2, DEFAULT_PACKET, .Tds80, config.limits)?
+        let RecvKeep { transport: ready, payload: reply_payload } = received2
+        finish_login(move ready, config, database, reply_payload.view_of(), true)?
+    } else {
+        let validate_request = fang.tds.sql_auth_request(.Strict, fang.tds.CLIENT_VERSION, 0u32)
+        let _session = fang.tds.validate_sql_prelogin(.Strict, validate_request, response) catch {
+            e => {
+                transport_close(move after_prelogin)
+                fail map_prelogin_error(e)
+            }
+        }
+        let login_payload = encode_sql_login_payload(config, host, database) catch {
+            e => {
+                transport_close(move after_prelogin)
+                fail e
+            }
+        }
+        let active2 = send_frame_keep(
+            move after_prelogin,
+            .Login7,
+            login_payload.view_of(),
+            DEFAULT_PACKET,
+            .Tds80,
+            config.limits,
+        )?
+        let received2 = recv_message_keep(move active2, DEFAULT_PACKET, .Tds80, config.limits)?
+        let RecvKeep { transport: ready, payload: reply_payload } = received2
+        finish_login(move ready, config, database, reply_payload.view_of(), false)?
+    }
+}
+
+priv fn session_poison(mut s: Session) needs { fang.tls.FangTls } {
+    if !s.poisoned {
+        s.poisoned = true
+        let taken = std.mem.replace<Transport>(mut s.transport, Transport.Closed)
+        transport_close(move taken)
+    }
+}
+
+priv fn session_poison_error(
+    mut s: Session,
+    e: fang.core.Error,
+) -> fang.core.Error needs { fang.tls.FangTls } {
+    session_poison(mut s)
+    e.clone()
+}
+
+priv fn session_write(mut s: Session, data: [u8]) needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let taken = std.mem.replace<Transport>(mut s.transport, Transport.Closed)
+    let updated = transport_write_keep(move taken, data)?
+    let previous = std.mem.replace<Transport>(mut s.transport, move updated)
+    transport_close(move previous)
+}
+
+priv fn session_read(mut s: Session, mut out: [u8]) -> u64
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    let taken = std.mem.replace<Transport>(mut s.transport, Transport.Closed)
+    let result = transport_read_keep(move taken, mut out)?
+    let (next, n) = result
+    let previous = std.mem.replace<Transport>(mut s.transport, move next)
+    transport_close(move previous)
+    n
+}
+
+priv fn session_send_payload(
+    mut s: Session,
+    kind: fang.tds.PacketType,
+    payload: [u8],
+    packet_size: u64,
+    version: fang.tds.Version,
+    limits: fang.core.Limits,
+) needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let frame = encode_frame(kind, payload, packet_size, version, limits)?
+    session_write(mut s, frame.view_of())?
+}
+
+priv fn session_recv_payload(mut s: Session) -> Vec<u8>
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    let decoder = fang.tds.Decoder.new(frame_limits(s.packet_size, s.version, s.limits)) catch {
+        fang.tds.Error { .. } => fail fang.core.Error.new(.InvalidConfig, "invalid TDS decoder limits"),
+    }
+    let buffer = std.bytes.Bytes.zeroed(8192u64)
+    loop {
+        let n = session_read(mut s, mut buffer.slice_mut(0u64, 8192u64))?
+        if n == 0u64 {
+            fail fang.core.Error.new(.Protocol, "connection closed before TDS reply completed")
+        }
+        let replies = decoder.push(buffer.view_of()[0..n]) catch {
+            fang.tds.Error { .. } => fail fang.core.Error.new(.Protocol, "invalid TDS packet framing"),
+        }
+        if replies.len() > 1u64 {
+            fail fang.core.Error.new(.Protocol, "unexpected multiple TDS replies")
+        }
+        if replies.len() == 1u64 {
+            fang.tds.finish(decoder) catch {
+                fang.tds.Error { .. } => fail fang.core.Error.new(.Protocol, "incomplete trailing TDS packet"),
+            }
+            let owned = replies
+            let reply = owned.pop() catch {
+                std.NotFound { .. } => fail fang.core.Error.new(.Protocol, "missing TDS reply"),
+            }
+            if reply.kind != .TabularResult || reply.status.ignore_event
+                || reply.status.reset_connection || reply.status.reset_skip_tran
+            {
+                fail fang.core.Error.new(.Protocol, "unexpected TDS reply packet")
+            }
+            if reply.payload.len() == 0u64 {
+                fail fang.core.Error.new(.Protocol, "empty TDS reply payload")
+            }
+            return reply.payload
+        }
+    }
+}
+
+priv fn is_route_host_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+priv fn is_route_instance_byte(b: u8) -> bool {
+    b > 0x20u8 && b < 0x7Fu8 && b != '\\' && b != '/' && b != '@' && b != '[' && b != ']'
+        && b != '%' && b != '?' && b != '#' && b != '"' && b != '\'' && b != ':' && b != ';'
+}
+
+/// Normalize a TDS routing target host, splitting off an optional `\instance`
+/// suffix. Only the bare DNS hostname is used for TCP, TLS SNI and SAN checks.
+priv fn routing_host(server: str) -> str fails { fang.core.Error } {
+    let bytes = std.bytes.of_str(server)
+    if bytes.len() == 0u64 || bytes.len() > 512u64 {
+        fail fang.core.Error.new(.Routing, "server returned an invalid routing target")
+    }
+    let slash: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '\\' {
+            if slash is .Some(_) {
+                fail fang.core.Error.new(.Routing, "server returned an invalid routing target")
+            }
+            slash = .Some(i)
+        }
+    }
+    let host_end = match slash {
+        .Some(at) => at,
+        .None => bytes.len(),
+    }
+    if host_end == 0u64 || host_end > 253u64 {
+        fail fang.core.Error.new(.Routing, "server returned an invalid routing target")
+    }
+    for i in 0..host_end {
+        if !is_route_host_byte(bytes[i]) {
+            fail fang.core.Error.new(.Routing, "server returned an invalid routing target")
+        }
+    }
+    if slash is .Some(at) {
+        if at + 1u64 >= bytes.len() {
+            fail fang.core.Error.new(.Routing, "server returned an invalid routing target")
+        }
+        for i in at + 1u64..bytes.len() {
+            if !is_route_instance_byte(bytes[i]) {
+                fail fang.core.Error.new(.Routing, "server returned an invalid routing target")
+            }
+        }
+    }
+    std.text.from_utf8_slice(bytes[0..host_end]) catch {
+        std.Malformed { .. } => fail fang.core.Error.new(.Routing, "server returned an invalid routing target"),
+    }
+}
+
+/// Open and authenticate a TDS session.
+///
+/// Follows ENVCHANGE routing redirects up to `config.max_redirects` when
+/// `config.follow_routing` is true, rejecting invalid targets and redirect
+/// loops. Every transport failure closes the connection before returning.
+pub fn open(config: Config) -> Session
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    config.check()?
+    let host = config.host.clone()
+    let port = config.port
+    let database = config.database.clone()
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert("$host:$port")
+    let redirects: u32 = 0u32
+    loop {
+        let outcome = match config.encryption {
+            .StrictTds8 => establish_strict(config, host, port, database)?,
+            .MandatoryTds74 | .OptionalTds74 => establish_tds74(config, host, port, database)?,
+        }
+        match move outcome {
+            .Ready { transport, packet_size, txn_descriptor, database: active } => {
+                let version: fang.tds.Version = match config.encryption {
+                    .StrictTds8 => .Tds80,
+                    _ => .Tds74,
+                }
+                return Session {
+                    transport,
+                    packet_size,
+                    txn_descriptor,
+                    limits: config.limits,
+                    version,
+                    poisoned: false,
+                }
+            }
+            .Redirect { server, port: next_port, database: route_db } => {
+                if !config.follow_routing {
+                    fail fang.core.Error.new(.Routing, "server requested routing while follow_routing is disabled")
+                }
+                if redirects >= config.max_redirects {
+                    fail fang.core.Error.new(.Routing, "routing redirect limit exceeded")
+                }
+                if next_port == 0u16 {
+                    fail fang.core.Error.new(.Routing, "server returned an invalid routing target")
+                }
+                let target_host = routing_host(server)?
+                let key = "$target_host:$next_port"
+                if !visited.insert(key) {
+                    fail fang.core.Error.new(.Routing, "routing redirect loop detected")
+                }
+                redirects += 1u32
+                host = target_host
+                port = next_port
+                match move route_db {
+                    .Some(db) => database = db,
+                    .None => (),
+                }
+            }
+        }
+    }
+}
+
+/// Execute a T-SQL batch and decode the complete structured result.
+///
+/// Updates the session packet size and transaction descriptor from returned
+/// ENVCHANGE tokens. Server ERROR tokens are returned in `batch.errors`.
+pub fn query(mut s: Session, sql: str) -> fang.tds.ResultBatch
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    if s.poisoned {
+        fail fang.core.Error.new(.Protocol, "session is unusable after a protocol error; reconnect")
+    }
+    let frame = fang.tds.sql_batch_encode_with_frame(
+        sql,
+        s.txn_descriptor,
+        s.limits,
+        frame_limits(s.packet_size, s.version, s.limits),
+    ) catch {
+        e => fail session_poison_error(mut s, map_sql_batch_error(e)),
+    }
+    session_write(mut s, frame.view_of()) catch {
+        e => fail session_poison_error(mut s, e),
+    }
+    let payload = session_recv_payload(mut s) catch {
+        e => fail session_poison_error(mut s, e),
+    }
+    let normalized = normalize_result_payload(payload.view_of())
+    let batch = fang.tds.result_decode_with_version(normalized.view_of(), s.limits, s.version) catch {
+        e => fail session_poison_error(mut s, map_result_error(e)),
+    }
+    for i in 0..batch.env_changes.len() {
+        let change = batch.env_changes[i]
+        if change.packet_size is .Some(size) {
+            s.packet_size = size
+        }
+        if change.transaction_descriptor is .Some(desc) {
+            if change.transaction_clear {
+                s.txn_descriptor = 0u64
+            } else {
+                s.txn_descriptor = desc
+            }
+        } else if change.change_type == fang.tds.ENV_RESET_CONNECTION_ACK {
+            s.txn_descriptor = 0u64
+        }
+    }
+    batch
+}
+
+/// True when the session currently has an active transaction descriptor.
+/// `exec_with_retry` uses this to refuse retrying inside an explicit transaction.
+pub fn in_transaction(s: Session) -> bool {
+    s.txn_descriptor != 0u64
+}
+
+/// Execute a DDL/DML batch. Fails with a structured server error carrying the
+/// exact SQL Server error number, class and message when ERROR tokens appear.
+pub fn exec(mut s: Session, sql: str) -> u64
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    let batch = query(mut s, sql)?
+    if batch.errors.len() > 0u64 {
+        fail server_error_to_core(batch.errors[0u64], .Query)
+    }
+    check_batch_errors(batch)?
+    if batch.done.len() == 0u64 { return 0u64 }
+    let last = batch.done[batch.done.len() - 1u64]
+    if last.status.count_valid { last.row_count } else { 0u64 }
+}
+
+/// Begin an explicit SQL transaction and track its descriptor across batches.
+pub fn begin(mut s: Session) needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let batch = query(mut s, "BEGIN TRANSACTION")?
+    check_batch_errors(batch)?
+    if s.txn_descriptor == 0u64 {
+        fail fang.core.Error.new(.Protocol, "BEGIN TRANSACTION did not return a transaction descriptor")
+    }
+}
+
+/// Commit the active SQL transaction.
+pub fn commit(mut s: Session) needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let batch = query(mut s, "COMMIT TRANSACTION")?
+    check_batch_errors(batch)?
+}
+
+/// Roll back the active SQL transaction.
+pub fn rollback(mut s: Session) needs { fang.tls.FangTls } fails { fang.core.Error } {
+    let batch = query(mut s, "ROLLBACK TRANSACTION")?
+    check_batch_errors(batch)?
+}
+
+/// Change the current database with a safely quoted `USE` statement.
+pub fn use_database(mut s: Session, database: str)
+    needs { fang.tls.FangTls }
+    fails { fang.core.Error } {
+    if database.len() == 0u64 {
+        fail fang.core.Error.new(.InvalidConfig, "database name must be non-empty")
+    }
+    for b in std.bytes.of_str(database) {
+        if b < 32u8 || b == 127u8 {
+            fail fang.core.Error.new(.InvalidConfig, "database name contains control characters")
+        }
+    }
+    let _ = exec(mut s, "USE ${quote_ident(database)}")?
+}
+
+/// Close the session and release its transport. Never fails.
+pub fn close(move s: Session) needs { fang.tls.FangTls } {
+    let Session { transport, .. } = move s
+    transport_close(move transport)
+}

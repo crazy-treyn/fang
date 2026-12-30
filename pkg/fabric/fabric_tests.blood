@@ -1,0 +1,321 @@
+namespace fang.fabric
+
+priv struct MockFabricServer {
+    child: std.sys.IoChild
+}
+
+priv fn fabric_mock_script() -> str needs { std.sys.Fs } {
+    let local = std.sys.Fs.exists("test_mock_tds.py") ?? false
+    if local { return "test_mock_tds.py" }
+    "pkg/fabric/test_mock_tds.py"
+}
+
+priv fn fabric_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("testdata/$name") catch {
+        std.sys.IoError { .. } => std.sys.Fs.read("pkg/fabric/testdata/$name")?,
+    }
+}
+
+priv fn fabric_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = fabric_fixture(name)?
+    std.text.from_utf8(bytes)?
+}
+
+priv fn start_fabric_mock(
+    mode: u8,
+    redirect_port: u16,
+) -> (MockFabricServer, u16) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, fabric_mock_script())
+    std.sys.arg(mut cmd, "${mode}")
+    std.sys.arg(mut cmd, "${redirect_port}")
+    std.sys.arg(mut cmd, fang.tls.ALPN_TDS)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let n = std.sys.IoChild.read_stdout_within(mut child, mut out, 5_000_000_000u64) catch {
+        e => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        }
+    }
+    let buf = out.view_of()
+    let port: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = buf[i]
+        if b >= '0' && b <= '9' {
+            port = port * 10u64 + (b - '0').to_u64()
+        } else if b == '\n' || b == '\r' {
+            break
+        }
+        i += 1u64
+    }
+    assert port > 0u64 && port <= 65_535u64
+    (MockFabricServer { child }, port.to_u16())
+}
+
+priv fn wait_fabric_mock(move server: MockFabricServer) -> i64 needs { std.sys.Process } {
+    let MockFabricServer { child } = move server
+    let exit = std.sys.IoChild.close_exit(move child) catch {
+        std.sys.IoError { .. } => return -1i64,
+    }
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0i64 - number.to_i64(),
+        .Unknown => -2i64,
+    }
+}
+
+priv fn config_problem(config: Config) -> fang.core.Error {
+    try {
+        config.check()?
+        fang.core.Error.new(.InvalidConfig, "unexpected config success")
+    } catch {
+        e => e,
+    }
+}
+
+priv fn clone_problem(spec: CloneTableSpec) -> fang.core.Error {
+    try {
+        let _ = clone_table_sql(spec)?
+        fang.core.Error.new(.InvalidConfig, "unexpected clone success")
+    } catch {
+        e => e,
+    }
+}
+
+test "Fabric config fails closed for tokens, warehouses and strict-only structure" {
+    let good = Config {
+        host: "example.datawarehouse.fabric.microsoft.com",
+        warehouse: "Warehouse One",
+        access_token: "eyJhbGciOiJSUzI1NiJ9.synthetic-token",
+    }
+    good.check()?
+
+    let empty_token = config_problem(Config {
+        host: "example.datawarehouse.fabric.microsoft.com",
+        warehouse: "Warehouse One",
+        access_token: "",
+    })
+    assert empty_token.kind == .InvalidConfig
+
+    let whitespace_token = config_problem(Config {
+        host: "example.datawarehouse.fabric.microsoft.com",
+        warehouse: "Warehouse One",
+        access_token: "token with space",
+    })
+    assert whitespace_token.kind == .InvalidConfig
+
+    let control_token = config_problem(Config {
+        host: "example.datawarehouse.fabric.microsoft.com",
+        warehouse: "Warehouse One",
+        access_token: "token\nwith-control",
+    })
+    assert control_token.kind == .InvalidConfig
+    assert !control_token.message.contains("token\nwith-control")
+
+    let non_ascii = config_problem(Config {
+        host: "example.datawarehouse.fabric.microsoft.com",
+        warehouse: "Warehouse One",
+        access_token: "tökén",
+    })
+    assert non_ascii.kind == .InvalidConfig
+
+    let empty_warehouse = config_problem(Config {
+        host: "example.datawarehouse.fabric.microsoft.com",
+        warehouse: "",
+        access_token: "synthetic-token",
+    })
+    assert empty_warehouse.kind == .InvalidConfig
+
+    let bad_warehouse = config_problem(Config {
+        host: "example.datawarehouse.fabric.microsoft.com",
+        warehouse: "Warehouse;DROP",
+        access_token: "synthetic-token",
+    })
+    assert bad_warehouse.kind == .InvalidConfig
+}
+
+test "Fabric error classification maps snapshot conflicts, transient errors and 15816" {
+    let e24556 = fang.core.Error.with_code(.Query, 24556i32, "snapshot conflict")
+    let c24556 = classify_fabric_error(e24556)
+    assert c24556.kind == .Conflict && c24556.retryable
+
+    let e24706 = fang.core.Error.with_code(.Query, 24706i32, "snapshot conflict 2")
+    let c24706 = classify_fabric_error(e24706)
+    assert c24706.kind == .Conflict && c24706.retryable
+
+    let e24804 = fang.core.Error.with_code(.Query, 24804i32, "gateway transient")
+    let c24804 = classify_fabric_error(e24804)
+    assert c24804.kind == .Transient && c24804.retryable
+
+    let e6005 = fang.core.Error.with_code(.Query, 6005i32, "gateway transient")
+    let c6005 = classify_fabric_error(e6005)
+    assert c6005.kind == .Transient && c6005.retryable
+
+    let e6008 = fang.core.Error.with_code(.Query, 6008i32, "gateway transient")
+    let c6008 = classify_fabric_error(e6008)
+    assert c6008.kind == .Transient && c6008.retryable
+
+    let e15816 = fang.core.Error.with_code(.Query, 15816i32, "distributed restriction")
+    let c15816 = classify_fabric_error(e15816)
+    assert c15816.kind == .Unsupported && !c15816.retryable
+
+    let eother = fang.core.Error.with_code(.Query, 208i32, "Invalid object name")
+    let cother = classify_fabric_error(eother)
+    assert cother.kind == .Query && cother.code == 208i32 && !cother.retryable
+}
+
+test "Fabric clone and metadata SQL helpers validate input and avoid cross-catalog joins" {
+    let plain = clone_table_sql(CloneTableSpec {
+        target_schema: "dbo",
+        target_table: "target",
+        source_schema: "dbo",
+        source_table: "source",
+    })?
+    assert plain == "CREATE TABLE [dbo].[target] AS CLONE OF [dbo].[source]"
+
+    let at = clone_table_sql(CloneTableSpec {
+        target_schema: "a]b",
+        target_table: "t",
+        source_schema: "dbo",
+        source_table: "src",
+        at_timestamp: "2026-05-20T12:34:56Z",
+    })?
+    assert at == "CREATE TABLE [a]]b].[t] AS CLONE OF [dbo].[src] AT '2026-05-20T12:34:56Z'"
+
+    let bad_time = clone_problem(CloneTableSpec {
+        target_schema: "dbo",
+        target_table: "t",
+        source_schema: "dbo",
+        source_table: "s",
+        at_timestamp: "2026-05-20' OR 1=1 --",
+    })
+    assert bad_time.kind == .InvalidConfig
+
+    let bad_ident = clone_problem(CloneTableSpec {
+        target_schema: "",
+        target_table: "t",
+        source_schema: "dbo",
+        source_table: "s",
+    })
+    assert bad_ident.kind == .InvalidConfig
+
+    let sql = list_columns_sql("dbo", "o'brien")
+    assert sql.contains("INFORMATION_SCHEMA.COLUMNS")
+    assert sql.contains("TABLE_SCHEMA = N'dbo'")
+    assert sql.contains("TABLE_NAME = N'o''brien'")
+    assert sql.contains("ORDER BY ORDINAL_POSITION")
+    assert !sql.contains("TABLE_CATALOG")
+    assert !sql.contains("JOIN")
+}
+
+test "Fabric strict TDS 8.0 Entra loopback follows routing, queries rows, classifies errors and retries conflicts" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = fabric_text("ca.pem")?
+        let (target, target_port) = start_fabric_mock(2u8, 0u16)?
+        defer { assert wait_fabric_mock(move target) == 0i64 }
+        let (router, router_port) = start_fabric_mock(3u8, target_port)?
+        defer { assert wait_fabric_mock(move router) == 0i64 }
+        let config = Config {
+            host: "localhost",
+            port: router_port,
+            warehouse: "mock_warehouse",
+            access_token: "synthetic-fabric-token-123",
+            ca_pem,
+            follow_routing: true,
+        }
+        let session = open(config)?
+        {
+            defer fang.mssql.close(move session)
+            let rows = fang.mssql.query(mut session, "SELECT 42 AS v")?
+            assert rows.sets.len() == 1u64
+            assert rows.sets[0].columns.len() == 1u64
+            assert rows.sets[0].columns[0].name == "v"
+            assert rows.sets[0].rows.len() == 1u64
+            assert rows.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+
+            let errored = fang.mssql.query(mut session, "SELECT * FROM bad_table")?
+            assert errored.errors.len() == 1u64
+            assert errored.errors[0u64].number == 208u32
+            assert errored.errors[0u64].class == 16u8
+
+            let conflict: fang.core.Error = try {
+                let _ = fang.mssql.exec(mut session, "INSERT conflict")?
+                fang.core.Error.new(.Query, "unexpected conflict success")
+            } catch {
+                e => classify_fabric_error(e),
+            }
+            assert conflict.kind == .Conflict && conflict.retryable && conflict.code == 24556i32
+
+            let unsupported: fang.core.Error = try {
+                let _ = fang.mssql.exec(mut session, "SELECT unsupported")?
+                fang.core.Error.new(.Query, "unexpected unsupported success")
+            } catch {
+                e => classify_fabric_error(e),
+            }
+            assert unsupported.kind == .Unsupported && !unsupported.retryable && unsupported.code == 15816i32
+
+            assert exec_with_retry(mut session, "SELECT retry-once", 2u32)? == 1u64
+
+            fang.mssql.begin(mut session)?
+            assert fang.mssql.in_transaction(session)
+            let in_txn: fang.core.Error = try {
+                let _ = exec_with_retry(mut session, "INSERT conflict", 2u32)?
+                fang.core.Error.new(.Query, "unexpected in-transaction success")
+            } catch {
+                e => classify_fabric_error(e),
+            }
+            assert in_txn.kind == .Conflict && in_txn.retryable && in_txn.code == 24556i32
+            fang.mssql.rollback(mut session)?
+            assert !fang.mssql.in_transaction(session)
+        }
+    }
+}
+
+test "Fabric open refuses routing when disabled and scrubs tokens from server login errors" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = fabric_text("ca.pem")?
+
+        let (router, router_port) = start_fabric_mock(3u8, 1u16)?
+        defer { assert wait_fabric_mock(move router) == 0i64 }
+        let refused: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: router_port,
+                warehouse: "mock_warehouse",
+                access_token: "synthetic-fabric-token-123",
+                ca_pem: ca_pem.clone(),
+                follow_routing: false,
+            })?
+            fang.mssql.close(move s)
+            fang.core.Error.new(.Routing, "unexpected routing success")
+        } catch {
+            e => e,
+        }
+        assert refused.kind == .Routing
+
+        let (deny, deny_port) = start_fabric_mock(6u8, 0u16)?
+        defer { assert wait_fabric_mock(move deny) == 0i64 }
+        let secret = "SyntheticFabricSecretTokenXYZ"
+        let denied: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: deny_port,
+                warehouse: "mock_warehouse",
+                access_token: secret.clone(),
+                ca_pem,
+                follow_routing: false,
+            })?
+            fang.mssql.close(move s)
+            fang.core.Error.new(.Auth, "unexpected login success")
+        } catch {
+            e => e,
+        }
+        assert denied.code == 18456i32
+        assert !denied.message.contains(secret)
+        assert denied.message.contains(fang.core.REDACTED)
+    }
+}
