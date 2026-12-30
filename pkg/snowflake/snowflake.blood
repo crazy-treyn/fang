@@ -353,3 +353,57 @@ priv fn sf_make_uuid(counter: u64) -> str needs { std.sys.Clock } {
     }
     out.into_str() ?? ""
 }
+
+/// Monotonic deadline `ms` milliseconds from now, saturating on overflow.
+priv fn sf_deadline_after_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let budget = if ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { ms * 1_000_000u64 }
+    if budget > std.u64.MAX - now {
+        return std.u64.MAX
+    }
+    now + budget
+}
+
+/// Remaining nanoseconds until a monotonic deadline; zero once elapsed.
+priv fn sf_remaining_ns(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return 0u64
+    }
+    deadline_ns - now
+}
+
+/// SQL API v2 poll backoff: 50ms for polls 1-4, 100ms for polls 5-10, 250ms after.
+priv fn sf_poll_backoff_ms(poll_count: u64) -> u64 {
+    if poll_count <= 4u64 {
+        50u64
+    } else if poll_count <= 10u64 {
+        100u64
+    } else {
+        250u64
+    }
+}
+
+/// Session poll backoff: 50ms, then 100ms, then 250ms thereafter.
+priv fn sf_session_poll_backoff_ms(poll_count: u64) -> u64 {
+    if poll_count == 0u64 {
+        50u64
+    } else if poll_count == 1u64 {
+        100u64
+    } else {
+        250u64
+    }
+}
+
+/// Sleep for at most `ms` milliseconds, never past `remaining_ns`.
+priv fn sf_sleep_clamped_ms(ms: u64, remaining_ns: u64) needs { std.sys.Clock } {
+    let want_ns = if ms > std.u64.MAX / 1_000_000u64 {
+        std.u64.MAX
+    } else {
+        ms * 1_000_000u64
+    }
+    let sleep_ns = std.num.min(want_ns, remaining_ns)
+    if sleep_ns > 0u64 {
+        std.time.sleep(std.time.nanos(sleep_ns))
+    }
+}

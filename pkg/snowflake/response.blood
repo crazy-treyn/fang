@@ -741,6 +741,34 @@ priv fn sf_extract_statement_handle(body: [u8]) -> str {
     resp_try_str_field(root, "statementHandle")
 }
 
+/// Return `data.getResultUrl` (or root `getResultUrl`) when a Session response
+/// reports an in-progress query (`code` `333333` or `333334`) with a poll URL.
+/// Returns `None` for completed/error responses and for pending responses that
+/// omit the URL, so direct decoding still fails closed for the latter.
+priv fn sf_session_pending_url(body: [u8]) -> Option<str> {
+    let root = std.json.Cursor.new(body)
+    let code_root = resp_try_str_field(root, "code").trim().clone()
+    let root_url = resp_try_str_field(root, "getResultUrl")
+    let code_data = ""
+    let data_url = ""
+    if resp_try_opt_field(root, "data") is Some(data) {
+        code_data = resp_try_str_field(data, "code").trim().clone()
+        data_url = resp_try_str_field(data, "getResultUrl")
+    }
+    let pending = code_root == "333333" || code_root == "333334"
+        || code_data == "333333" || code_data == "333334"
+    if !pending {
+        return .None
+    }
+    if !data_url.is_empty() {
+        return .Some(data_url)
+    }
+    if !root_url.is_empty() {
+        return .Some(root_url)
+    }
+    .None
+}
+
 /// Extract `(token, masterToken)` from a successful Session login response.
 priv fn sf_parse_login_tokens(body: [u8]) -> (str, str) fails { fang.core.Error } {
     let root = std.json.Cursor.new(body)

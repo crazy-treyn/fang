@@ -157,23 +157,33 @@ priv fn sql_poll_statement(
     mut c: SqlClient,
     handle: str,
     req_id: str,
+    timeout_seconds: u64,
 ) -> QueryResult
     needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { fang.core.Error } {
-    let max_polls: u64 = if c.config.limits.io_timeout_ms < 200u64 {
-        1u64
-    } else if c.config.limits.io_timeout_ms / 200u64 > 600u64 {
-        600u64
-    } else {
-        c.config.limits.io_timeout_ms / 200u64
-    }
-    let encoded_handle = sf_url_component(handle)
-    loop (attempt: u64 = 0) {
-        if attempt >= max_polls {
-            fail fang.core.Error.new(.Timeout, "timed out waiting for Snowflake async statement")
+    let budget_ms: u64 = if timeout_seconds > 0u64 {
+        if timeout_seconds > std.u64.MAX / 1_000u64 {
+            std.u64.MAX
+        } else {
+            timeout_seconds * 1_000u64
         }
-        if attempt > 0u64 {
-            std.time.sleep(std.time.millis(100))
+    } else {
+        c.config.limits.io_timeout_ms
+    }
+    let deadline = sf_deadline_after_ms(budget_ms)
+    let encoded_handle = sf_url_component(handle)
+    let polls_done: u64 = 0u64
+    loop {
+        let remaining = sf_remaining_ns(deadline)
+        if remaining == 0u64 {
+            let cancel_ok = try {
+                SqlClient.cancel(mut c, handle)?
+                true
+            } catch {
+                fang.core.Error { .. } => false,
+            }
+            let _ = cancel_ok
+            fail fang.core.Error.new(.Timeout, "timed out waiting for Snowflake async statement")
         }
         let url = "${c.endpoint}/api/v2/statements/${encoded_handle}?requestId=${req_id}"
         let headers = sql_headers(c.config, c.endpoint)?
@@ -191,7 +201,12 @@ priv fn sql_poll_statement(
             return sql_decode_with_partitions(mut c, resp.body)?
         }
         if resp.status == 202u16 {
-            continue(attempt + 1u64)
+            polls_done += 1u64
+            let after = sf_remaining_ns(deadline)
+            if after > 0u64 {
+                sf_sleep_clamped_ms(sf_poll_backoff_ms(polls_done), after)
+            }
+            continue
         }
         fail sf_scrub_error_secret(
             sf_parse_http_error(resp.status, resp.body, c.config.auth),
@@ -241,7 +256,7 @@ pub fn SqlClient.query_with(
         if handle.is_empty() {
             fail fang.core.Error.new(.Protocol, "async SQL API response is missing statementHandle")
         }
-        return sql_poll_statement(mut c, handle, req_id)?
+        return sql_poll_statement(mut c, handle, req_id, options.timeout_seconds)?
     }
     fail sf_scrub_error_secret(
         sf_parse_http_error(resp.status, resp.body, c.config.auth),

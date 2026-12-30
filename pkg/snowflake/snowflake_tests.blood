@@ -140,6 +140,12 @@ priv fn st_http_response_gzip(status: u16, body: str) -> Vec<u8> {
 
 /// Read every request from the server side and close the server sockets.
 priv fn st_capture_requests(env: StTestEnv) -> Vec<str> needs { std.sys.Net } {
+    // Close client ends that were never consumed (timed-out polls may queue
+    // extra responses) so unused server sockets see EOF instead of blocking.
+    for raw in env.client_raws {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
     let out: Vec<str> = []
     let n = env.server_raws.len()
     let i: u64 = 0
@@ -887,3 +893,242 @@ test "SQL API rejects numRows mismatch and Session rejects code 333333" {
         assert err333.kind == .Unsupported
     }
 }
+
+const ST_SESSION_PENDING_1: str = "{\"success\":true,\"code\":\"333333\",\"message\":\"Query in progress\",\"data\":{\"queryId\":\"q-poll-1\",\"getResultUrl\":\"/queries/q-poll-1/result\"}}"
+
+const ST_SESSION_PENDING_2: str = "{\"success\":true,\"code\":\"333334\",\"message\":\"Query in progress\",\"data\":{\"queryId\":\"q-poll-2\",\"getResultUrl\":\"/queries/q-poll-2/result\"}}"
+
+const ST_SESSION_POLL_500: str = "{\"code\":\"390500\",\"message\":\"poll failed token=sess_tok_secret_abc master=sess_master_secret_xyz\",\"success\":false}"
+
+test "SQL API v2 polls two 202 responses then decodes the final result" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push(st_http_response(202u16, ST_SQL_202))
+        responses.push(st_http_response(202u16, ST_SQL_202))
+        responses.push(st_http_response(200u16, ST_SQL_SIMPLE))
+        let env = st_test_env(responses)?
+        let client = st_open_client(env.port, 0u8)?
+        let raws = env.client_raws.clone()
+        let result = provide { StTestNet(env.port, move raws) } {
+            SqlClient.query(mut client, "SELECT 7")?
+        }
+        let reqs = st_capture_requests(env)
+        assert reqs.len() == 3u64
+        assert reqs[0].contains("POST /api/v2/statements?requestId=")
+        assert reqs[1].contains("GET /api/v2/statements/async-handle-1?requestId=")
+        assert reqs[2].contains("GET /api/v2/statements/async-handle-1?requestId=")
+        assert result.statement_handle == "async-handle-1"
+        assert result.total_rows == 1u64
+        assert result.rows[0][0] == fang.core.Value.I64(7i64)
+    }
+}
+
+test "SQL API v2 poll honors QueryOptions timeout_seconds and cancels on timeout" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        for _i in 0..20u64 {
+            responses.push(st_http_response(202u16, ST_SQL_202))
+        }
+        let env = st_test_env(responses)?
+        let client = st_open_client(env.port, 0u8)?
+        let raws = env.client_raws.clone()
+        let timer = std.time.Timer.start()
+        let err = provide { StTestNet(env.port, move raws) } {
+            try {
+                let _ = SqlClient.query_with(
+                    mut client,
+                    "SELECT slow",
+                    QueryOptions { timeout_seconds: 1u64 },
+                )?
+                fang.core.Error.new(.Protocol, "expected async timeout")
+            } catch {
+                e => e,
+            }
+        }
+        let elapsed = timer.elapsed_ms()
+        let reqs = st_capture_requests(env)
+        assert err.kind == .Timeout
+        assert err.message.contains("timed out waiting for Snowflake async statement")
+        assert elapsed >= 800u64
+        assert elapsed < 5000u64
+        assert reqs.len() >= 2u64
+        let found_cancel = false
+        for req in reqs {
+            if req.contains("POST /api/v2/statements/async-handle-1/cancel") {
+                found_cancel = true
+                assert req.contains("Authorization: Bearer ")
+            }
+        }
+        assert found_cancel
+    }
+}
+
+test "internal session polls getResultUrl for 333333/333334 until rows arrive" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let r: Vec<str> = []
+        r.push(st_http_response(200u16, ST_LOGIN_OK))
+        r.push(st_http_response(200u16, ST_SESSION_PENDING_1))
+        r.push(st_http_response(200u16, ST_SESSION_PENDING_2))
+        r.push(st_http_response(200u16, ST_SESSION_OK))
+        let env = st_test_env(r)?
+        let cfg = st_config(env.port, 3u8)
+        let raws = env.client_raws.clone()
+        let result = provide { StTestNet(env.port, move raws) } {
+            let session = Session.open(move cfg)?
+            let res = Session.query(mut session, "SELECT id, name FROM t")?
+            Session.close(move session)
+            res
+        }
+        let reqs = st_capture_requests(env)
+        assert reqs.len() == 4u64
+        assert reqs[0].contains("POST /session/v1/login-request?")
+        assert reqs[1].contains("POST /queries/v1/query-request?requestId=")
+        assert reqs[2].contains("GET /queries/q-poll-1/result")
+        assert reqs[2].contains("Authorization: Snowflake Token=\"sess_tok_secret_abc\"")
+        assert reqs[3].contains("GET /queries/q-poll-2/result")
+        assert reqs[3].contains("Authorization: Snowflake Token=\"sess_tok_secret_abc\"")
+        assert result.statement_handle == "q-handle-1"
+        assert result.total_rows == 1u64
+        assert result.columns.len() == 2u64
+        assert result.rows[0][0] == fang.core.Value.I64(42i64)
+        assert result.rows[0][1] == fang.core.Value.Str("hello")
+    }
+}
+
+test "internal session rejects hostile getResultUrl paths without polling" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let ok_path = try {
+            sess_validate_poll_path("/queries/q1/result?x=1")?
+            true
+        } catch {
+            fang.core.Error { .. } => false,
+        }
+        assert ok_path
+        let bad_ws = try {
+            sess_validate_poll_path("/queries/q1/result\r\nX-Evil: 1")?
+            fang.core.Error.new(.Protocol, "expected rejection")
+        } catch {
+            e => e,
+        }
+        assert bad_ws.kind == .Protocol
+        let bad_space = try {
+            sess_validate_poll_path("/queries/q1/result x")?
+            fang.core.Error.new(.Protocol, "expected rejection")
+        } catch {
+            e => e,
+        }
+        assert bad_space.kind == .Protocol
+
+        let hosts = ["https://evil.example/steal", "//evil.example/steal"]
+        let idx: u64 = 0u64
+        while idx < hosts.len() {
+            let hostile = hosts[idx].clone()
+            let body = "{\"success\":true,\"code\":\"333333\",\"message\":\"in progress\",\"data\":{\"queryId\":\"q-evil\",\"getResultUrl\":\"${hostile}\"}}"
+            let r: Vec<str> = []
+            r.push(st_http_response(200u16, ST_LOGIN_OK))
+            r.push(st_http_response(200u16, body))
+            let env = st_test_env(r)?
+            let cfg = st_config(env.port, 3u8)
+            let raws = env.client_raws.clone()
+            let err = provide { StTestNet(env.port, move raws) } {
+                let session = Session.open(move cfg)?
+                let qerr = try {
+                    let _ = Session.query(mut session, "SELECT 1")?
+                    fang.core.Error.new(.Protocol, "expected hostile getResultUrl rejection")
+                } catch {
+                    e => e,
+                }
+                Session.close(move session)
+                qerr
+            }
+            let reqs = st_capture_requests(env)
+            assert err.kind == .Protocol
+            assert !err.message.contains("evil.example")
+            assert reqs.len() == 2u64
+            assert !reqs[1].contains("GET ")
+            assert !reqs[1].contains("evil.example")
+            idx += 1u64
+        }
+    }
+}
+
+test "internal session polling times out at io_timeout_ms and aborts the query" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let r: Vec<str> = []
+        r.push(st_http_response(200u16, ST_LOGIN_OK))
+        r.push(st_http_response(200u16, ST_SESSION_PENDING_1))
+        for _i in 0..4u64 {
+            r.push(st_http_response(200u16, ST_SESSION_PENDING_1))
+        }
+        r.push(st_http_response(200u16, ST_CANCEL_OK))
+        let env = st_test_env(r)?
+        let cfg = st_config_limits(env.port, 3u8, fang.core.Limits { io_timeout_ms: 500u64 })
+        let raws = env.client_raws.clone()
+        let timer = std.time.Timer.start()
+        let (err, elapsed) = provide { StTestNet(env.port, move raws) } {
+            let session = Session.open(move cfg)?
+            let qerr = try {
+                let _ = Session.query(mut session, "SELECT slow_session")?
+                fang.core.Error.new(.Protocol, "expected session polling timeout")
+            } catch {
+                e => e,
+            }
+            let ms = timer.elapsed_ms()
+            Session.close(move session)
+            (qerr, ms)
+        }
+        let reqs = st_capture_requests(env)
+        assert err.kind == .Timeout
+        assert err.message.contains("timed out waiting for Snowflake session query")
+        assert !err.message.contains("sess_tok_secret_abc")
+        assert !err.message.contains("sess_master_secret_xyz")
+        assert elapsed >= 350u64
+        assert elapsed < 5000u64
+        let found_abort = false
+        for req in reqs {
+            if req.contains("POST /queries/v1/abort-request") {
+                found_abort = true
+                assert req.contains("Authorization: Snowflake Token=\"sess_tok_secret_abc\"")
+                assert req.contains("\"sqlText\":\"SELECT slow_session\"")
+                assert req.contains("\"requestId\":\"")
+            }
+        }
+        assert found_abort
+    }
+}
+
+test "internal session polling HTTP errors redact session and master tokens" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let r: Vec<str> = []
+        r.push(st_http_response(200u16, ST_LOGIN_OK))
+        r.push(st_http_response(200u16, ST_SESSION_PENDING_1))
+        r.push(st_http_response(500u16, ST_SESSION_POLL_500))
+        let env = st_test_env(r)?
+        let cfg = st_config(env.port, 3u8)
+        let raws = env.client_raws.clone()
+        let err = provide { StTestNet(env.port, move raws) } {
+            let session = Session.open(move cfg)?
+            let qerr = try {
+                let _ = Session.query(mut session, "SELECT 1")?
+                fang.core.Error.new(.Protocol, "expected polling HTTP error")
+            } catch {
+                e => e,
+            }
+            Session.close(move session)
+            qerr
+        }
+        let reqs = st_capture_requests(env)
+        assert reqs.len() == 3u64
+        assert err.kind == .Transient
+        assert !err.message.contains("sess_tok_secret_abc")
+        assert !err.message.contains("sess_master_secret_xyz")
+        assert err.message.contains("<redacted>")
+    }
+}
+

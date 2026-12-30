@@ -112,12 +112,96 @@ pub fn Session.open(
     }
 }
 
+priv fn sess_validate_poll_path(path: str) -> () fails { fang.core.Error } {
+    if !path.starts_with("/") || path.starts_with("//") {
+        fail fang.core.Error.new(
+            .Protocol,
+            "Snowflake session getResultUrl must be a safe relative path starting with /",
+        )
+    }
+    let raw = std.bytes.of_str(path)
+    for b in raw {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n'
+            || b < 0x20u8 || b == 0x7Fu8
+        {
+            fail fang.core.Error.new(
+                .Protocol,
+                "Snowflake session getResultUrl contains forbidden whitespace or control characters",
+            )
+        }
+    }
+}
+
+priv fn sess_abort_request(
+    mut s: Session,
+    statement: str,
+    req_id: str,
+) -> ()
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    let url = "${s.endpoint}/queries/v1/abort-request"
+    let body_buf = std.bytes.Bytes.with_capacity(statement.len() + req_id.len() + 64u64)
+    body_buf.push_str("{\"sqlText\":")
+    body_buf.push_str(sf_json_quote(statement))
+    body_buf.push_str(",\"requestId\":")
+    body_buf.push_str(sf_json_quote(req_id))
+    body_buf.push_str("}")
+    let headers: Vec<fang.tls.HttpHeader> = [
+        fang.tls.HttpHeader { name: "Accept", value: "application/json" },
+        fang.tls.HttpHeader { name: "Content-Type", value: "application/json" },
+        fang.tls.HttpHeader { name: "User-Agent", value: "fang-snowflake/0.1.0" },
+        fang.tls.HttpHeader {
+            name: "Authorization",
+            value: "Snowflake Token=\"${s.token}\"",
+        },
+    ]
+    let resp = sf_http_request(
+        .Post,
+        url,
+        headers,
+        std.bytes.of_str(body_buf.into_str() ?? "{}"),
+        s.config.ca_pem,
+        s.config.allow_insecure_loopback_http,
+        s.config.limits,
+    )?
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return
+    }
+    fail sf_scrub_error_secret(
+        sf_parse_session_error(resp.status, resp.body, s.config.auth, s.token),
+        s.master_token,
+    )
+}
+
+/// Best-effort abort plus the canonical timeout error for Session polling.
+priv fn sess_timeout_error(
+    mut s: Session,
+    statement: str,
+    req_id: str,
+) -> fang.core.Error
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let abort_ok = try {
+        sess_abort_request(mut s, statement, req_id)?
+        true
+    } catch {
+        fang.core.Error { .. } => false,
+    }
+    let _ = abort_ok
+    fang.core.Error.new(.Timeout, "timed out waiting for Snowflake session query")
+}
+
 priv fn sess_query_impl(
     mut s: Session,
     statement: str,
 ) -> QueryResult
     needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { fang.core.Error } {
+    let timeout_ms = if s.config.limits.io_timeout_ms == 0u64 {
+        300_000u64
+    } else {
+        s.config.limits.io_timeout_ms
+    }
+    let deadline = sf_deadline_after_ms(timeout_ms)
     let req_id = sf_make_uuid(s.request_counter)
     s.request_counter += 1u64
     let seq = s.sequence_id
@@ -165,7 +249,66 @@ priv fn sess_query_impl(
             s.master_token,
         )
     }
-    sf_decode_session_result(resp.body, s.config.limits)?
+    match sf_session_pending_url(resp.body) {
+        .Some(initial_path) => {
+            sess_validate_poll_path(initial_path)?
+            let path = initial_path
+            let attempt: u64 = 0u64
+            loop {
+                let remaining = sf_remaining_ns(deadline)
+                if remaining == 0u64 {
+                    fail sess_timeout_error(mut s, statement, req_id)
+                }
+                sf_sleep_clamped_ms(sf_session_poll_backoff_ms(attempt), remaining)
+                if sf_remaining_ns(deadline) == 0u64 {
+                    fail sess_timeout_error(mut s, statement, req_id)
+                }
+                let poll_url = "${s.endpoint}${path}"
+                let headers: Vec<fang.tls.HttpHeader> = [
+                    fang.tls.HttpHeader { name: "Accept", value: "application/json" },
+                    fang.tls.HttpHeader { name: "User-Agent", value: "fang-snowflake/0.1.0" },
+                    fang.tls.HttpHeader {
+                        name: "Authorization",
+                        value: "Snowflake Token=\"${s.token}\"",
+                    },
+                ]
+                let poll_resp = sf_http_request(
+                    .Get,
+                    poll_url,
+                    headers,
+                    Vec.new(),
+                    s.config.ca_pem,
+                    s.config.allow_insecure_loopback_http,
+                    s.config.limits,
+                )?
+                if poll_resp.status != 200u16 {
+                    fail sf_scrub_error_secret(
+                        sf_parse_session_error(poll_resp.status, poll_resp.body, s.config.auth, s.token),
+                        s.master_token,
+                    )
+                }
+                let poll_success = match sf_session_success(poll_resp.body) {
+                    .Some(v) => v,
+                    .None => fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake session response"),
+                }
+                if !poll_success {
+                    fail sf_scrub_error_secret(
+                        sf_parse_session_error(200u16, poll_resp.body, s.config.auth, s.token),
+                        s.master_token,
+                    )
+                }
+                match sf_session_pending_url(poll_resp.body) {
+                    .Some(next_path) => {
+                        sess_validate_poll_path(next_path)?
+                        path = next_path
+                        attempt += 1u64
+                    },
+                    .None => return sf_decode_session_result(poll_resp.body, s.config.limits)?,
+                }
+            }
+        },
+        .None => return sf_decode_session_result(resp.body, s.config.limits)?,
+    }
 }
 
 /// Run a query on the session and decode its typed result.
