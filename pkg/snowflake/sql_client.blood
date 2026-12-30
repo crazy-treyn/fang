@@ -153,6 +153,30 @@ priv fn sql_decode_with_partitions(
     result
 }
 
+/// Best-effort cancel; never masks the caller's primary failure.
+priv fn sql_best_effort_cancel(
+    mut c: SqlClient,
+    handle: str,
+) needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let cancel_ok = try {
+        SqlClient.cancel(mut c, handle)?
+        true
+    } catch {
+        fang.core.Error { .. } => false,
+    }
+    let _ = cancel_ok
+}
+
+/// Best-effort cancel plus the canonical timeout error for async polling.
+priv fn sql_poll_timeout_error(
+    mut c: SqlClient,
+    handle: str,
+) -> fang.core.Error
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    sql_best_effort_cancel(mut c, handle)
+    fang.core.Error.new(.Timeout, "timed out waiting for Snowflake async statement")
+}
+
 priv fn sql_poll_statement(
     mut c: SqlClient,
     handle: str,
@@ -161,46 +185,61 @@ priv fn sql_poll_statement(
 ) -> QueryResult
     needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { fang.core.Error } {
-    let budget_ms: u64 = if timeout_seconds > 0u64 {
-        if timeout_seconds > std.u64.MAX / 1_000u64 {
-            std.u64.MAX
-        } else {
-            timeout_seconds * 1_000u64
-        }
-    } else {
-        c.config.limits.io_timeout_ms
-    }
+    let budget_ms = sf_query_budget_ms(timeout_seconds, c.config.limits.io_timeout_ms)
     let deadline = sf_deadline_after_ms(budget_ms)
     let encoded_handle = sf_url_component(handle)
     let polls_done: u64 = 0u64
+    let transient_errors: u64 = 0u64
     loop {
         let remaining = sf_remaining_ns(deadline)
         if remaining == 0u64 {
-            let cancel_ok = try {
-                SqlClient.cancel(mut c, handle)?
-                true
-            } catch {
-                fang.core.Error { .. } => false,
-            }
-            let _ = cancel_ok
-            fail fang.core.Error.new(.Timeout, "timed out waiting for Snowflake async statement")
+            fail sql_poll_timeout_error(mut c, handle)
         }
         let url = "${c.endpoint}/api/v2/statements/${encoded_handle}?requestId=${req_id}"
         let headers = sql_headers(c.config, c.endpoint)?
         let secret = sql_authorization_secret(headers)
-        let resp = sf_http_request(
-            .Get,
-            url,
-            headers,
-            Vec.new(),
-            c.config.ca_pem,
-            c.config.allow_insecure_loopback_http,
-            c.config.limits,
-        )?
+        let poll_result: Result<fang.tls.HttpResponse, fang.core.Error> = try {
+            let poll_response = sf_http_request(
+                .Get,
+                url,
+                headers,
+                Vec.new(),
+                c.config.ca_pem,
+                c.config.allow_insecure_loopback_http,
+                sf_remaining_limits(c.config.limits, deadline),
+            )?
+            let ok: Result<fang.tls.HttpResponse, fang.core.Error> = .Ok(poll_response)
+            ok
+        } catch {
+            e => .Err(e),
+        }
+        let resp = match move poll_result {
+            .Ok(poll_response) => poll_response,
+            .Err(e) => {
+                if sf_poll_transport_retryable(e)
+                    && transient_errors + 1u64 < SF_MAX_POLL_TRANSIENT_ERRORS
+                    && sf_remaining_ns(deadline) > 0u64
+                {
+                    transient_errors += 1u64
+                    polls_done += 1u64
+                    let after = sf_remaining_ns(deadline)
+                    if after > 0u64 {
+                        sf_sleep_clamped_ms(sf_poll_backoff_ms(polls_done), after)
+                    }
+                    continue
+                }
+                if e.kind == .Timeout && sf_remaining_ns(deadline) == 0u64 {
+                    fail sql_poll_timeout_error(mut c, handle)
+                }
+                sql_best_effort_cancel(mut c, handle)
+                fail e
+            },
+        }
         if resp.status == 200u16 {
             return sql_decode_with_partitions(mut c, resp.body)?
         }
         if resp.status == 202u16 {
+            transient_errors = 0u64
             polls_done += 1u64
             let after = sf_remaining_ns(deadline)
             if after > 0u64 {
@@ -208,10 +247,24 @@ priv fn sql_poll_statement(
             }
             continue
         }
-        fail sf_scrub_error_secret(
+        let poll_err = sf_scrub_error_secret(
             sf_parse_http_error(resp.status, resp.body, c.config.auth),
             secret,
         )
+        if sf_poll_status_retryable(resp.status)
+            && transient_errors + 1u64 < SF_MAX_POLL_TRANSIENT_ERRORS
+            && sf_remaining_ns(deadline) > 0u64
+        {
+            transient_errors += 1u64
+            polls_done += 1u64
+            let after = sf_remaining_ns(deadline)
+            if after > 0u64 {
+                sf_sleep_clamped_ms(sf_poll_backoff_ms(polls_done), after)
+            }
+            continue
+        }
+        sql_best_effort_cancel(mut c, handle)
+        fail poll_err
     }
 }
 
@@ -239,15 +292,33 @@ pub fn SqlClient.query_with(
     let body = sql_build_body(statement, options, c.config)
     let headers = sql_headers(c.config, c.endpoint)?
     let secret = sql_authorization_secret(headers)
-    let resp = sf_http_request(
-        .Post,
-        url,
-        headers,
-        std.bytes.of_str(body),
-        c.config.ca_pem,
-        c.config.allow_insecure_loopback_http,
-        c.config.limits,
-    )?
+    let post_limits = c.config.limits
+    let budget_ms = sf_query_budget_ms(options.timeout_seconds, post_limits.io_timeout_ms)
+    post_limits.io_timeout_ms = std.num.min(post_limits.io_timeout_ms, budget_ms)
+    let post_result: Result<fang.tls.HttpResponse, fang.core.Error> = try {
+        let response = sf_http_request(
+            .Post,
+            url,
+            headers,
+            std.bytes.of_str(body),
+            c.config.ca_pem,
+            c.config.allow_insecure_loopback_http,
+            post_limits,
+        )?
+        let ok: Result<fang.tls.HttpResponse, fang.core.Error> = .Ok(response)
+        ok
+    } catch {
+        e => .Err(e),
+    }
+    let resp = match move post_result {
+        .Ok(response) => response,
+        .Err(e) => {
+            if e.kind == .Timeout {
+                sql_best_effort_cancel(mut c, req_id)
+            }
+            fail e
+        },
+    }
     if resp.status == 200u16 {
         return sql_decode_with_partitions(mut c, resp.body)?
     }
@@ -295,7 +366,7 @@ pub fn SqlClient.cancel(
         std.bytes.of_str("{}"),
         c.config.ca_pem,
         c.config.allow_insecure_loopback_http,
-        c.config.limits,
+        sf_abort_limits(c.config.limits),
     )?
     if resp.status >= 200u16 && resp.status < 300u16 {
         return

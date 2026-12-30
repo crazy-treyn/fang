@@ -162,7 +162,7 @@ priv fn sess_abort_request(
         std.bytes.of_str(body_buf.into_str() ?? "{}"),
         s.config.ca_pem,
         s.config.allow_insecure_loopback_http,
-        s.config.limits,
+        sf_abort_limits(s.config.limits),
     )?
     if resp.status >= 200u16 && resp.status < 300u16 {
         return
@@ -173,13 +173,12 @@ priv fn sess_abort_request(
     )
 }
 
-/// Best-effort abort plus the canonical timeout error for Session polling.
-priv fn sess_timeout_error(
+/// Best-effort abort; never masks the caller's primary failure.
+priv fn sess_best_effort_abort(
     mut s: Session,
     statement: str,
     req_id: str,
-) -> fang.core.Error
-    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+) needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock } {
     let abort_ok = try {
         sess_abort_request(mut s, statement, req_id)?
         true
@@ -187,6 +186,16 @@ priv fn sess_timeout_error(
         fang.core.Error { .. } => false,
     }
     let _ = abort_ok
+}
+
+/// Best-effort abort plus the canonical timeout error for Session polling.
+priv fn sess_timeout_error(
+    mut s: Session,
+    statement: str,
+    req_id: str,
+) -> fang.core.Error
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    sess_best_effort_abort(mut s, statement, req_id)
     fang.core.Error.new(.Timeout, "timed out waiting for Snowflake session query")
 }
 
@@ -224,15 +233,30 @@ priv fn sess_query_impl(
             value: "Snowflake Token=\"${s.token}\"",
         },
     ]
-    let resp = sf_http_request(
-        .Post,
-        url,
-        headers,
-        std.bytes.of_str(body_buf.into_str() ?? "{}"),
-        s.config.ca_pem,
-        s.config.allow_insecure_loopback_http,
-        s.config.limits,
-    )?
+    let post_result: Result<fang.tls.HttpResponse, fang.core.Error> = try {
+        let response = sf_http_request(
+            .Post,
+            url,
+            headers,
+            std.bytes.of_str(body_buf.into_str() ?? "{}"),
+            s.config.ca_pem,
+            s.config.allow_insecure_loopback_http,
+            s.config.limits,
+        )?
+        let ok: Result<fang.tls.HttpResponse, fang.core.Error> = .Ok(response)
+        ok
+    } catch {
+        e => .Err(e),
+    }
+    let resp = match move post_result {
+        .Ok(response) => response,
+        .Err(e) => {
+            if e.kind == .Timeout {
+                sess_best_effort_abort(mut s, statement, req_id)
+            }
+            fail e
+        },
+    }
     if resp.status != 200u16 {
         fail sf_scrub_error_secret(
             sf_parse_session_error(resp.status, resp.body, s.config.auth, s.token),
@@ -254,6 +278,7 @@ priv fn sess_query_impl(
             sess_validate_poll_path(initial_path)?
             let path = initial_path
             let attempt: u64 = 0u64
+            let transient_errors: u64 = 0u64
             loop {
                 let remaining = sf_remaining_ns(deadline)
                 if remaining == 0u64 {
@@ -272,34 +297,87 @@ priv fn sess_query_impl(
                         value: "Snowflake Token=\"${s.token}\"",
                     },
                 ]
-                let poll_resp = sf_http_request(
-                    .Get,
-                    poll_url,
-                    headers,
-                    Vec.new(),
-                    s.config.ca_pem,
-                    s.config.allow_insecure_loopback_http,
-                    s.config.limits,
-                )?
+                let poll_result: Result<fang.tls.HttpResponse, fang.core.Error> = try {
+                    let poll_response = sf_http_request(
+                        .Get,
+                        poll_url,
+                        headers,
+                        Vec.new(),
+                        s.config.ca_pem,
+                        s.config.allow_insecure_loopback_http,
+                        sf_remaining_limits(s.config.limits, deadline),
+                    )?
+                    let ok: Result<fang.tls.HttpResponse, fang.core.Error> = .Ok(poll_response)
+                    ok
+                } catch {
+                    e => .Err(e),
+                }
+                let poll_resp = match move poll_result {
+                    .Ok(poll_response) => poll_response,
+                    .Err(e) => {
+                        if sf_poll_transport_retryable(e)
+                            && transient_errors + 1u64 < SF_MAX_POLL_TRANSIENT_ERRORS
+                            && sf_remaining_ns(deadline) > 0u64
+                        {
+                            transient_errors += 1u64
+                            attempt += 1u64
+                            continue
+                        }
+                        if e.kind == .Timeout && sf_remaining_ns(deadline) == 0u64 {
+                            fail sess_timeout_error(mut s, statement, req_id)
+                        }
+                        sess_best_effort_abort(mut s, statement, req_id)
+                        fail e
+                    },
+                }
                 if poll_resp.status != 200u16 {
-                    fail sf_scrub_error_secret(
+                    let poll_err = sf_scrub_error_secret(
                         sf_parse_session_error(poll_resp.status, poll_resp.body, s.config.auth, s.token),
                         s.master_token,
                     )
+                    if sf_poll_status_retryable(poll_resp.status)
+                        && transient_errors + 1u64 < SF_MAX_POLL_TRANSIENT_ERRORS
+                        && sf_remaining_ns(deadline) > 0u64
+                    {
+                        transient_errors += 1u64
+                        attempt += 1u64
+                        continue
+                    }
+                    sess_best_effort_abort(mut s, statement, req_id)
+                    fail poll_err
                 }
+                transient_errors = 0u64
                 let poll_success = match sf_session_success(poll_resp.body) {
                     .Some(v) => v,
-                    .None => fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake session response"),
+                    .None => {
+                        sess_best_effort_abort(mut s, statement, req_id)
+                        fail fang.core.Error.new(.Protocol, "invalid JSON in Snowflake session response")
+                    },
                 }
                 if !poll_success {
-                    fail sf_scrub_error_secret(
+                    let poll_err = sf_scrub_error_secret(
                         sf_parse_session_error(200u16, poll_resp.body, s.config.auth, s.token),
                         s.master_token,
                     )
+                    sess_best_effort_abort(mut s, statement, req_id)
+                    fail poll_err
                 }
                 match sf_session_pending_url(poll_resp.body) {
                     .Some(next_path) => {
-                        sess_validate_poll_path(next_path)?
+                        let path_result: Result<(), fang.core.Error> = try {
+                            sess_validate_poll_path(next_path)?
+                            let ok: Result<(), fang.core.Error> = .Ok(())
+                            ok
+                        } catch {
+                            e => .Err(e),
+                        }
+                        match move path_result {
+                            .Ok(()) => (),
+                            .Err(e) => {
+                                sess_best_effort_abort(mut s, statement, req_id)
+                                fail e
+                            },
+                        }
                         path = next_path
                         attempt += 1u64
                     },

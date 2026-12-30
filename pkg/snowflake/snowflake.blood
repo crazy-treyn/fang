@@ -55,6 +55,12 @@ pub struct QueryOptions {
 /// Hard cap on SQL API v2 result partitions fetched for one statement.
 pub const MAX_PARTITIONS: u64 = 1_000u64
 
+/// Maximum consecutive transient poll failures before cancelling/aborting.
+priv const SF_MAX_POLL_TRANSIENT_ERRORS: u64 = 5u64
+
+/// Upper bound on best-effort abort/cancel request deadlines.
+priv const SF_ABORT_TIMEOUT_MS: u64 = 5_000u64
+
 /// Decoded statement result shared by both SQL API v2 and internal Session queries.
 @derive(Eq, Show)
 pub struct QueryResult {
@@ -393,6 +399,57 @@ priv fn sf_session_poll_backoff_ms(poll_count: u64) -> u64 {
     } else {
         250u64
     }
+}
+
+/// Poll HTTP statuses that are safe to retry while the deadline remains.
+priv fn sf_poll_status_retryable(status: u16) -> bool {
+    status == 429u16 || status == 503u16
+}
+
+/// Transport failures that may be retried during polling while time remains.
+priv fn sf_poll_transport_retryable(e: fang.core.Error) -> bool {
+    e.kind == .Connect || e.kind == .Transient || e.kind == .Timeout
+}
+
+/// Effective query budget in milliseconds: `timeout_seconds` when set, else
+/// the configured transport I/O timeout, saturating on conversion overflow.
+priv fn sf_query_budget_ms(timeout_seconds: u64, fallback_ms: u64) -> u64 {
+    if timeout_seconds == 0u64 {
+        return fallback_ms
+    }
+    if timeout_seconds > std.u64.MAX / 1_000u64 {
+        return std.u64.MAX
+    }
+    timeout_seconds * 1_000u64
+}
+
+/// Limits with a short bounded deadline for best-effort abort/cancel requests
+/// so cleanup cannot inherit a long query timeout and hang the caller.
+priv fn sf_abort_limits(limits: fang.core.Limits) -> fang.core.Limits {
+    let out = limits
+    let cap = std.num.min(limits.io_timeout_ms, SF_ABORT_TIMEOUT_MS)
+    out.io_timeout_ms = cap
+    out.connect_timeout_ms = std.num.min(limits.connect_timeout_ms, cap)
+    out
+}
+
+/// Limits whose per-request I/O timeout is capped to the remaining monotonic
+/// query deadline so one hanging poll cannot overrun the total budget.
+priv fn sf_remaining_limits(
+    limits: fang.core.Limits,
+    deadline_ns: u64,
+) -> fang.core.Limits needs { std.sys.Clock } {
+    let out = limits
+    let remaining = sf_remaining_ns(deadline_ns)
+    let remaining_ms = if remaining == 0u64 {
+        1u64
+    } else {
+        let whole = remaining / 1_000_000u64
+        let extra = if remaining % 1_000_000u64 == 0u64 { 0u64 } else { 1u64 }
+        if whole > std.u64.MAX - extra { std.u64.MAX } else { whole + extra }
+    }
+    out.io_timeout_ms = std.num.min(limits.io_timeout_ms, remaining_ms)
+    out
 }
 
 /// Sleep for at most `ms` milliseconds, never past `remaining_ns`.

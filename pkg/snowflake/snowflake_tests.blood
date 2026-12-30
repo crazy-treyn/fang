@@ -55,6 +55,7 @@ priv fn st_http_response(status: u16, body: str) -> str {
         422u16 => "Unprocessable Content"
         429u16 => "Too Many Requests"
         500u16 => "Internal Server Error"
+        503u16 => "Service Unavailable"
         _ => "Status"
     }
     "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
@@ -103,7 +104,9 @@ priv fn st_test_env_bytes(responses: Vec<Vec<u8>>) -> StTestEnv needs { std.sys.
             },
         }
         try {
-            std.sys.Net.send(server, resp.view_of())?
+            if resp.len() > 0u64 {
+                std.sys.Net.send(server, resp.view_of())?
+            }
         } catch {
             e => {
                 std.sys.Net.close_quiet(move client)
@@ -189,6 +192,8 @@ const ST_SQL_401: str = "{\"code\":\"390146\",\"message\":\"Bearer token is miss
 const ST_SQL_429: str = "{\"code\":\"390999\",\"message\":\"Too many requests\"}"
 
 const ST_SQL_500: str = "{\"code\":\"390500\",\"message\":\"Internal error\"}"
+
+const ST_SQL_503: str = "{\"code\":\"390503\",\"message\":\"Service unavailable\"}"
 
 const ST_SQL_PART1: str = "{\"code\":\"090001\",\"sqlState\":\"00000\",\"message\":\"Statement executed successfully.\",\"statementHandle\":\"part-handle-1\",\"resultSetMetaData\":{\"format\":\"jsonv2\",\"numRows\":2,\"rowType\":[{\"name\":\"ID\",\"type\":\"fixed\",\"nullable\":true,\"precision\":38,\"scale\":0}],\"partitionInfo\":[{\"rowCount\":1},{\"rowCount\":1}]},\"data\":[[\"1\"]]}"
 
@@ -900,6 +905,8 @@ const ST_SESSION_PENDING_2: str = "{\"success\":true,\"code\":\"333334\",\"messa
 
 const ST_SESSION_POLL_500: str = "{\"code\":\"390500\",\"message\":\"poll failed token=sess_tok_secret_abc master=sess_master_secret_xyz\",\"success\":false}"
 
+const ST_SESSION_POLL_503: str = "{\"code\":\"390503\",\"message\":\"poll unavailable token=sess_tok_secret_abc\",\"success\":false}"
+
 test "SQL API v2 polls two 202 responses then decodes the final result" {
     provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
         std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
@@ -1132,3 +1139,262 @@ test "internal session polling HTTP errors redact session and master tokens" {
     }
 }
 
+test "internal session initial POST timeout aborts the running query" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let r: Vec<str> = []
+        r.push(st_http_response(200u16, ST_LOGIN_OK))
+        r.push("")
+        r.push(st_http_response(200u16, ST_CANCEL_OK))
+        let env = st_test_env(r)?
+        let cfg = st_config_limits(env.port, 3u8, fang.core.Limits { io_timeout_ms: 400u64 })
+        let raws = env.client_raws.clone()
+        let timer = std.time.Timer.start()
+        let (err, elapsed) = provide { StTestNet(env.port, move raws) } {
+            let session = Session.open(move cfg)?
+            let qerr = try {
+                let _ = Session.query(mut session, "SELECT blocked_post")?
+                fang.core.Error.new(.Protocol, "expected initial POST timeout")
+            } catch {
+                e => e,
+            }
+            let ms = timer.elapsed_ms()
+            Session.close(move session)
+            (qerr, ms)
+        }
+        let reqs = st_capture_requests(env)
+        assert err.kind == .Timeout
+        assert elapsed >= 300u64
+        assert elapsed < 3000u64
+        assert reqs.len() == 3u64
+        assert reqs[0].contains("POST /session/v1/login-request?")
+        assert reqs[1].contains("POST /queries/v1/query-request?requestId=")
+        assert reqs[2].contains("POST /queries/v1/abort-request")
+        assert reqs[2].contains("\"sqlText\":\"SELECT blocked_post\"")
+        assert reqs[2].contains("\"requestId\":\"")
+        assert reqs[2].contains("Authorization: Snowflake Token=\"sess_tok_secret_abc\"")
+        let marker = "requestId="
+        let start = reqs[1].find(marker)? + marker.len()
+        let req_id = reqs[1][start..start + 36u64].clone()
+        assert reqs[2].contains("\"requestId\":\"${req_id}\"")
+    }
+}
+
+test "SQL API v2 initial POST caps io timeout to timeout_seconds and cancels" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let responses: Vec<str> = []
+        responses.push("")
+        responses.push(st_http_response(200u16, ST_CANCEL_OK))
+        let env = st_test_env(responses)?
+        let cfg = st_config_limits(env.port, 0u8, fang.core.Limits { io_timeout_ms: 5000u64 })
+        let client = SqlClient.open(move cfg)?
+        let raws = env.client_raws.clone()
+        let timer = std.time.Timer.start()
+        let (err, elapsed) = provide { StTestNet(env.port, move raws) } {
+            let qerr = try {
+                let _ = SqlClient.query_with(
+                    mut client,
+                    "SELECT blocked_post",
+                    QueryOptions { timeout_seconds: 1u64 },
+                )?
+                fang.core.Error.new(.Protocol, "expected initial POST timeout")
+            } catch {
+                e => e,
+            }
+            (qerr, timer.elapsed_ms())
+        }
+        let reqs = st_capture_requests(env)
+        assert err.kind == .Timeout
+        assert elapsed >= 800u64
+        assert elapsed < 4000u64
+        assert reqs.len() == 2u64
+        assert reqs[0].contains("POST /api/v2/statements?requestId=")
+        assert reqs[1].contains("POST /api/v2/statements/")
+        assert reqs[1].contains("/cancel")
+        assert reqs[1].contains("Authorization: Bearer ")
+        let marker = "requestId="
+        let start = reqs[0].find(marker)? + marker.len()
+        let req_id = reqs[0][start..start + 36u64].clone()
+        assert reqs[1].contains("/api/v2/statements/${req_id}/cancel")
+    }
+}
+
+test "SQL API v2 retries transient 503 and 429 poll responses" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+
+        let r1: Vec<str> = []
+        r1.push(st_http_response(202u16, ST_SQL_202))
+        r1.push(st_http_response(503u16, ST_SQL_503))
+        r1.push(st_http_response(200u16, ST_SQL_SIMPLE))
+        let env1 = st_test_env(r1)?
+        let client1 = st_open_client(env1.port, 0u8)?
+        let raws1 = env1.client_raws.clone()
+        let result1 = provide { StTestNet(env1.port, move raws1) } {
+            SqlClient.query(mut client1, "SELECT 7")?
+        }
+        let reqs1 = st_capture_requests(env1)
+        assert reqs1.len() == 3u64
+        assert reqs1[1].contains("GET /api/v2/statements/async-handle-1")
+        assert reqs1[2].contains("GET /api/v2/statements/async-handle-1")
+        assert result1.rows[0][0] == fang.core.Value.I64(7i64)
+
+        let r2: Vec<str> = []
+        r2.push(st_http_response(202u16, ST_SQL_202))
+        r2.push(st_http_response(429u16, ST_SQL_429))
+        r2.push(st_http_response(200u16, ST_SQL_SIMPLE))
+        let env2 = st_test_env(r2)?
+        let client2 = st_open_client(env2.port, 0u8)?
+        let raws2 = env2.client_raws.clone()
+        let result2 = provide { StTestNet(env2.port, move raws2) } {
+            SqlClient.query(mut client2, "SELECT 7")?
+        }
+        let reqs2 = st_capture_requests(env2)
+        assert reqs2.len() == 3u64
+        assert reqs2[1].contains("GET /api/v2/statements/async-handle-1")
+        assert reqs2[2].contains("GET /api/v2/statements/async-handle-1")
+        assert result2.rows[0][0] == fang.core.Value.I64(7i64)
+    }
+}
+
+test "SQL API v2 cancels when poll fails terminally or exhausts transient retries" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+
+        let r1: Vec<str> = []
+        r1.push(st_http_response(202u16, ST_SQL_202))
+        r1.push(st_http_response(500u16, ST_SQL_500))
+        r1.push(st_http_response(200u16, ST_CANCEL_OK))
+        let env1 = st_test_env(r1)?
+        let client1 = st_open_client(env1.port, 0u8)?
+        let raws1 = env1.client_raws.clone()
+        let err1 = provide { StTestNet(env1.port, move raws1) } {
+            try {
+                let _ = SqlClient.query(mut client1, "SELECT 7")?
+                fang.core.Error.new(.Protocol, "expected poll 500 failure")
+            } catch {
+                e => e,
+            }
+        }
+        let reqs1 = st_capture_requests(env1)
+        assert err1.kind == .Transient
+        assert reqs1.len() == 3u64
+        assert reqs1[2].contains("POST /api/v2/statements/async-handle-1/cancel")
+        assert reqs1[2].contains("Authorization: Bearer ")
+
+        let r2: Vec<str> = []
+        r2.push(st_http_response(202u16, ST_SQL_202))
+        for _i in 0..5u64 {
+            r2.push(st_http_response(503u16, ST_SQL_503))
+        }
+        r2.push(st_http_response(200u16, ST_CANCEL_OK))
+        let env2 = st_test_env(r2)?
+        let client2 = st_open_client(env2.port, 0u8)?
+        let raws2 = env2.client_raws.clone()
+        let err2 = provide { StTestNet(env2.port, move raws2) } {
+            try {
+                let _ = SqlClient.query(mut client2, "SELECT 7")?
+                fang.core.Error.new(.Protocol, "expected exhausted poll retries")
+            } catch {
+                e => e,
+            }
+        }
+        let reqs2 = st_capture_requests(env2)
+        assert err2.kind == .Transient
+        assert reqs2.len() == 7u64
+        assert reqs2[6].contains("POST /api/v2/statements/async-handle-1/cancel")
+    }
+}
+
+test "internal session polling retries transient 503 responses" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+        let r: Vec<str> = []
+        r.push(st_http_response(200u16, ST_LOGIN_OK))
+        r.push(st_http_response(200u16, ST_SESSION_PENDING_1))
+        r.push(st_http_response(503u16, ST_SESSION_POLL_503))
+        r.push(st_http_response(200u16, ST_SESSION_OK))
+        let env = st_test_env(r)?
+        let cfg = st_config(env.port, 3u8)
+        let raws = env.client_raws.clone()
+        let result = provide { StTestNet(env.port, move raws) } {
+            let session = Session.open(move cfg)?
+            let res = Session.query(mut session, "SELECT id, name FROM t")?
+            Session.close(move session)
+            res
+        }
+        let reqs = st_capture_requests(env)
+        assert reqs.len() == 4u64
+        assert reqs[2].contains("GET /queries/q-poll-1/result")
+        assert reqs[3].contains("GET /queries/q-poll-1/result")
+        assert result.rows[0][0] == fang.core.Value.I64(42i64)
+        assert result.rows[0][1] == fang.core.Value.Str("hello")
+    }
+}
+
+test "internal session aborts when poll fails terminally or exhausts transient retries" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("127.0.0.1", ["127.0.0.1"])
+
+        let r1: Vec<str> = []
+        r1.push(st_http_response(200u16, ST_LOGIN_OK))
+        r1.push(st_http_response(200u16, ST_SESSION_PENDING_1))
+        r1.push(st_http_response(500u16, ST_SESSION_POLL_500))
+        r1.push(st_http_response(200u16, ST_CANCEL_OK))
+        let env1 = st_test_env(r1)?
+        let cfg1 = st_config(env1.port, 3u8)
+        let raws1 = env1.client_raws.clone()
+        let err1 = provide { StTestNet(env1.port, move raws1) } {
+            let session = Session.open(move cfg1)?
+            let qerr = try {
+                let _ = Session.query(mut session, "SELECT slow_session")?
+                fang.core.Error.new(.Protocol, "expected session poll failure")
+            } catch {
+                e => e,
+            }
+            Session.close(move session)
+            qerr
+        }
+        let reqs1 = st_capture_requests(env1)
+        assert err1.kind == .Transient
+        assert !err1.message.contains("sess_tok_secret_abc")
+        assert !err1.message.contains("sess_master_secret_xyz")
+        assert reqs1.len() == 4u64
+        assert reqs1[3].contains("POST /queries/v1/abort-request")
+        assert reqs1[3].contains("\"sqlText\":\"SELECT slow_session\"")
+        assert reqs1[3].contains("\"requestId\":\"")
+        assert reqs1[3].contains("Authorization: Snowflake Token=\"sess_tok_secret_abc\"")
+        let marker = "requestId="
+        let start = reqs1[1].find(marker)? + marker.len()
+        let req_id = reqs1[1][start..start + 36u64].clone()
+        assert reqs1[3].contains("\"requestId\":\"${req_id}\"")
+
+        let r2: Vec<str> = []
+        r2.push(st_http_response(200u16, ST_LOGIN_OK))
+        r2.push(st_http_response(200u16, ST_SESSION_PENDING_1))
+        for _i in 0..5u64 {
+            r2.push(st_http_response(503u16, ST_SESSION_POLL_503))
+        }
+        r2.push(st_http_response(200u16, ST_CANCEL_OK))
+        let env2 = st_test_env(r2)?
+        let cfg2 = st_config(env2.port, 3u8)
+        let raws2 = env2.client_raws.clone()
+        let err2 = provide { StTestNet(env2.port, move raws2) } {
+            let session = Session.open(move cfg2)?
+            let qerr = try {
+                let _ = Session.query(mut session, "SELECT retry_session")?
+                fang.core.Error.new(.Protocol, "expected exhausted poll retries")
+            } catch {
+                e => e,
+            }
+            Session.close(move session)
+            qerr
+        }
+        let reqs2 = st_capture_requests(env2)
+        assert err2.kind == .Transient
+        assert reqs2.len() == 8u64
+        assert reqs2[7].contains("POST /queries/v1/abort-request")
+        assert reqs2[7].contains("\"sqlText\":\"SELECT retry_session\"")
+    }
+}
