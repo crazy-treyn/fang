@@ -1,4 +1,4 @@
-/// Explicit OpenSSL FFI boundary for fang.tls.
+/// Explicit static AWS-LC FFI boundary for fang.tls.
 namespace fang.tls
 
 /// Root tests and consumers provide this service. Direct dependencies need
@@ -14,6 +14,7 @@ pub extern service FangTls {
         ca_pem: [u8],
         alpn: [u8],
         require_alpn: u64,
+        tls_1_3_only: u64,
         handshake_timeout_ms: u64,
         io_timeout_ms: u64,
         mut err: [u8],

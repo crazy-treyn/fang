@@ -20,6 +20,7 @@ TDS_UPGRADE = 6
 HTTP_TLS = 7
 HTTP_PLAIN = 8
 TDS_EMPTY_FLOOD = 9
+WEAK_TLS12 = 10
 
 
 def u8(v):
@@ -127,11 +128,13 @@ class BioTls:
                     self.incoming.write(raw)
 
 
-def make_ctx(alpn, max_tls12=False):
+def make_ctx(alpn, max_tls12=False, ciphers=None):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if max_tls12:
         ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    if ciphers:
+        ctx.set_ciphers(ciphers)
     try:
         ctx.options |= ssl.OP_NO_TICKET
     except Exception:
@@ -323,7 +326,8 @@ def serve(mode, alpn):
                 if data is None:
                     return 0
                 bio.write_all(data)
-        ctx = make_ctx(alpn, max_tls12=(mode == ECHO_TLS12))
+        weak_ciphers = "ECDHE-RSA-AES256-SHA384:AES256-SHA256" if mode == WEAK_TLS12 else None
+        ctx = make_ctx(alpn, max_tls12=(mode in (ECHO_TLS12, WEAK_TLS12)), ciphers=weak_ciphers)
         tls = ctx.wrap_socket(conn, server_side=True)
         tls.settimeout(8.0)
         if mode == HTTP_TLS:

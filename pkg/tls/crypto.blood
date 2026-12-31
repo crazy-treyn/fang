@@ -1,4 +1,4 @@
-/// OpenSSL-backed RS256 signing/verification and SHA-256 helpers.
+/// AWS-LC-backed RS256 signing/verification and SHA-256 helpers.
 namespace fang.tls
 
 priv const CRYPTO_ERR_CAP: u64 = 1024u64

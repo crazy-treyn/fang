@@ -43,6 +43,8 @@ pub struct HttpRequest {
     /// Explicit opt-in for plaintext HTTP ONLY to 127.0.0.1, localhost or ::1.
     /// Plaintext HTTP to any other host is always refused.
     pub allow_insecure_loopback_http: bool = false
+    /// Require TLS 1.3 exclusively for HTTPS (refusing TLS 1.2).
+    pub tls_1_3_only: bool = false
 }
 
 /// Parsed HTTP response with bounded body bytes. Deliberately not `Show` to
@@ -907,6 +909,7 @@ pub fn https_request(req: HttpRequest, ca_pem: [u8]) -> HttpResponse
     let options = Options {
         connect_timeout_ms: req.connect_timeout_ms,
         io_timeout_ms: req.io_timeout_ms,
+        tls_1_3_only: req.tls_1_3_only,
     }
     if !url.https {
         if !req.allow_insecure_loopback_http {

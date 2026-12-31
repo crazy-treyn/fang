@@ -7,7 +7,7 @@ Pure-Blood database and cloud warehouse drivers — selectively pulled by subpac
 | Path | Package | Caps / FFI | Role |
 |---|---|---|---|
 | `pkg/core` | `fang.core` | `caps: []` | Shared redacted error kinds, retryability, limits, and column/dialect descriptors (complements official `pkg/sql`). |
-| `pkg/tls` | `fang.tls` | `caps: [.Clock, .Net]` + OpenSSL FFI | Cross-platform verified TLS 1.2/1.3 transport (TLS-first ALPN `tds/8.0`, TLS-after-PRELOGIN for TDS 7.4, HTTPS `http/1.1`). |
+| `pkg/tls` | `fang.tls` | `caps: [.Clock, .Net]` + static AWS-LC FFI | Cross-platform verified TLS 1.3/1.2 transport (pinned static AWS-LC with X25519MLKEM768 hybrid PQ, ECDHE+AEAD-only TLS 1.2, TLS-first ALPN `tds/8.0`, TLS-after-PRELOGIN for TDS 7.4, HTTPS `http/1.1`, RS256/SHA-256; zero system OpenSSL). |
 | `pkg/tds` | `fang.tds` | `caps: []` | Pure-Blood TDS 7.4 & 8.0 wire codecs (packet framing, PRELOGIN, SQL-auth & Entra FEDAUTH LOGIN7, routing tokens, SQLBatch, structured ERROR/INFO & typed results). |
 | `pkg/mssql` | `fang.mssql` | `caps: [.Clock, .Net]` | SQL Server TDS 7.4 / 8.0 driver and shared TDS session/routing engine. |
 | `pkg/fabric` | `fang.fabric` | `caps: [.Clock, .Net]` | Microsoft Fabric Warehouse driver layered over `fang.mssql`/`fang.tds` — fail-closed verified TLS 1.2+ (`Auto` TDS 8.0 strict with safe pre-auth TDS 7.4 mandatory STARTTLS fallback, or explicit `StrictTds8`/`MandatoryTds74`), Entra-only FEDAUTH, gateway routing redirects, `24556`/`24706` snapshot-conflict classification, and Fabric metadata/`AS CLONE OF` helpers. |

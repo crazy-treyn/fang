@@ -1,19 +1,18 @@
-// OpenSSL 3/4 client bridge for fang verified TLS transport, TDS 7.4 upgrade,
-// HTTPS/1.1 requests and RS256 signing.
+// AWS-LC client bridge for fang verified TLS 1.3/1.2 transport, TDS 7.4
+// STARTTLS upgrade, HTTPS/1.1 requests and RS256/SHA-256 crypto.
 //
-// Production calls only use the `fang_tls_*` client API below. Test-only
-// loopback servers live outside this production FFI source (see
-// test_loopback.py) so they are never linked into production consumers.
+// Statically linked against pinned, symbol-prefixed AWS-LC archives
+// (`anomalyco/awslc` v5.19.0-1) with zero system OpenSSL dependency.
 //
 // Design:
 //   - Blood's std.sys.Net/Dns/Clock dial TCP with deadlines and pass the owned
 //     socket descriptor and remaining handshake budget to this bridge.
-//   - OpenSSL performs chain, hostname (SAN, no CN fallback), SNI and ALPN
-//     verification. When an ALPN protocol is supplied, the client always offers
-//     it in ClientHello; callers control whether server ALPN echo is mandatory
-//     (`require_alpn=1`) or whether verified TLS 1.2/1.3 without an ALPN echo
-//     is accepted (`require_alpn=0`, still rejecting any mismatched ALPN).
-//     There is no trust bypass, no plaintext fallback and no TLS downgrade.
+//   - AWS-LC performs chain, CA:FALSE leaf, hostname (SAN-only, no CN
+//     fallback), SNI and ALPN verification. TLS 1.3 with hybrid post-quantum
+//     key exchange (X25519MLKEM768 / SecP256r1MLKEM768) is preferred; TLS 1.2
+//     is restricted to forward-secret AEAD suites only (no CBC, no static RSA),
+//     and callers can enforce TLS 1.3-only via `tls_1_3_only=1`. There is no
+//     trust bypass, no plaintext fallback and no protocol downgrade option.
 //   - Memory BIOs plus explicit non-blocking recv/send keep every socket write
 //     inside our deadline loop and avoid SIGPIPE on Linux (`MSG_NOSIGNAL`).
 //   - Each handle is a single connection. Fatal errors fail closed and release
@@ -24,17 +23,27 @@
 
 #include "socket_platform.h"
 
+#include <openssl/base.h>
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/mem.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 
-#if OPENSSL_VERSION_NUMBER < 0x30000000L
-#error "pkg/tls requires OpenSSL 3.0 or newer"
+#ifdef _WIN32
+#include <wincrypt.h>
+#endif
+
+#ifndef OPENSSL_IS_AWSLC
+#error "pkg/tls requires AWS-LC headers"
+#endif
+#ifdef OPENSSL_NO_THREADS
+#error "pkg/tls requires AWS-LC built with thread support"
 #endif
 
 #include <stdarg.h>
@@ -42,6 +51,31 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static const char FTLS_TLS13_CIPHERSUITES[] =
+    "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+
+/* Forward-secret AEAD-only TLS 1.2 cipher list (no CBC, no static RSA). */
+static const char FTLS_TLS12_CIPHERS[] =
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+    "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256";
+
+/* Hybrid post-quantum ML-KEM preferred for TLS 1.3, with classical ECDHE fallback. */
+static const uint16_t FTLS_PQ_GROUPS[] = {
+    SSL_GROUP_X25519_MLKEM768,
+    SSL_GROUP_SECP256R1_MLKEM768,
+    SSL_GROUP_X25519,
+    SSL_GROUP_SECP256R1,
+    SSL_GROUP_SECP384R1,
+};
+
+/* Classical forward-secret groups for TLS 1.2-capped TDS 7.4 STARTTLS. */
+static const uint16_t FTLS_TLS12_GROUPS[] = {
+    SSL_GROUP_X25519,
+    SSL_GROUP_SECP256R1,
+    SSL_GROUP_SECP384R1,
+};
 
 
 #define FTLS_MAGIC 0x46544c53u /* "FTLS" */
@@ -152,7 +186,7 @@ static void describe_ssl_error(SSL *ssl, int ssl_error, char *buf, size_t cap) {
             return;
         }
     }
-    snprintf(buf, cap, "OpenSSL TLS error %d", ssl_error);
+    snprintf(buf, cap, "AWS-LC TLS error %d", ssl_error);
 }
 
 static void conn_release(ftls_conn *c) {
@@ -417,7 +451,7 @@ static const char *code_message(int code, const char *timeout_msg, const char *c
     case FTLS_OOM:
         return "out of memory in TLS transport";
     case FTLS_TLS:
-        return "OpenSSL TLS failure";
+        return "AWS-LC TLS failure";
     case FTLS_PROTOCOL:
         return "TLS protocol failure";
     case FTLS_INVALID:
@@ -762,8 +796,8 @@ static int load_ca_pem(SSL_CTX *ctx, const uint8_t *pem, size_t len) {
     X509_STORE *store = SSL_CTX_get_cert_store(ctx);
     int added = 0;
     int failed = 0;
-    int count = sk_X509_INFO_num(infos);
-    for (int i = 0; i < count; i++) {
+    size_t count = sk_X509_INFO_num(infos);
+    for (size_t i = 0; i < count; i++) {
         X509_INFO *info = sk_X509_INFO_value(infos, i);
         if (!info || !info->x509) {
             continue;
@@ -785,11 +819,41 @@ static int load_ca_pem(SSL_CTX *ctx, const uint8_t *pem, size_t len) {
     return (failed == 0 && added > 0) ? 0 : -1;
 }
 
+static int verify_chain_cb(int preverify_ok, X509_STORE_CTX *xctx) {
+    if (!preverify_ok || !xctx) {
+        return preverify_ok;
+    }
+    int depth = X509_STORE_CTX_get_error_depth(xctx);
+    X509 *cert = X509_STORE_CTX_get_current_cert(xctx);
+    if (!cert) {
+        return 0;
+    }
+    uint32_t ex_flags = X509_get_extension_flags(cert);
+    if ((ex_flags & EXFLAG_INVALID) != 0u) {
+        X509_STORE_CTX_set_error(xctx, X509_V_ERR_INVALID_EXTENSION);
+        return 0;
+    }
+    int is_ca = X509_check_ca(cert);
+    if (depth == 0) {
+        if (is_ca == 1 || (ex_flags & EXFLAG_CA) != 0u) {
+            X509_STORE_CTX_set_error(xctx, X509_V_ERR_INVALID_CA);
+            return 0;
+        }
+    } else {
+        if (is_ca != 1 || (ex_flags & EXFLAG_CA) == 0u) {
+            X509_STORE_CTX_set_error(xctx, X509_V_ERR_INVALID_CA);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int check_client_post_handshake(
     ftls_conn *c,
     const uint8_t *expected_alpn,
     size_t expected_alpn_len,
     uint64_t require_alpn,
+    uint64_t tls_1_3_only,
     uint8_t *err,
     size_t err_cap) {
     if (expected_alpn_len > 0) {
@@ -814,22 +878,99 @@ static int check_client_post_handshake(
                  X509_verify_cert_error_string(vr));
         return fail_with(c, FTLS_TLS, err, err_cap, msg);
     }
-    if (SSL_version(c->ssl) < TLS1_2_VERSION) {
+    int min_ver = (tls_1_3_only != 0) ? TLS1_3_VERSION : TLS1_2_VERSION;
+    if (SSL_version(c->ssl) < min_ver) {
         return fail_with(c, FTLS_PROTOCOL, err, err_cap,
-                         "server negotiated a TLS version below 1.2");
+                         (tls_1_3_only != 0)
+                             ? "server negotiated a TLS version below 1.3"
+                             : "server negotiated a TLS version below 1.2");
     }
     return FTLS_OK;
 }
 
-static int default_roots(SSL_CTX *ctx) {
-#if defined(_WIN32) && OPENSSL_VERSION_NUMBER >= 0x30200000L
-    return SSL_CTX_load_verify_store(ctx, "org.openssl.winstore:");
-#elif defined(__APPLE__)
-    return SSL_CTX_load_verify_file(ctx, "/etc/ssl/cert.pem");
-#else
-    return SSL_CTX_set_default_verify_paths(ctx);
-#endif
+#if defined(_WIN32)
+static int win_cert_is_disallowed(HCERTSTORE disallowed, const uint8_t *der, DWORD len) {
+    if (!disallowed || !der || len == 0) {
+        return 0;
+    }
+    PCCERT_CONTEXT item = NULL;
+    while ((item = CertEnumCertificatesInStore(disallowed, item)) != NULL) {
+        if ((item->dwCertEncodingType & X509_ASN_ENCODING) != 0 &&
+            item->cbCertEncoded == len &&
+            CRYPTO_memcmp(item->pbCertEncoded, der, len) == 0) {
+            CertFreeCertificateContext(item);
+            return 1;
+        }
+    }
+    return 0;
 }
+
+static int default_roots(SSL_CTX *ctx) {
+    HCERTSTORE root_store = CertOpenSystemStoreW(0, L"ROOT");
+    if (!root_store) {
+        return 0;
+    }
+    HCERTSTORE disallowed = CertOpenSystemStoreW(0, L"Disallowed");
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    int added = 0;
+    PCCERT_CONTEXT item = NULL;
+    while ((item = CertEnumCertificatesInStore(root_store, item)) != NULL) {
+        if ((item->dwCertEncodingType & X509_ASN_ENCODING) == 0 ||
+            !item->pbCertEncoded || item->cbCertEncoded == 0) {
+            continue;
+        }
+        if (win_cert_is_disallowed(disallowed, item->pbCertEncoded, item->cbCertEncoded)) {
+            continue;
+        }
+        const unsigned char *p = item->pbCertEncoded;
+        X509 *cert = d2i_X509(NULL, &p, (long)item->cbCertEncoded);
+        if (!cert) {
+            ERR_clear_error();
+            continue;
+        }
+        if (X509_check_ca(cert) == 1) {
+            if (X509_STORE_add_cert(store, cert) == 1) {
+                added++;
+            } else {
+                unsigned long e = ERR_peek_last_error();
+                if (ERR_GET_REASON(e) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                    added++;
+                }
+                ERR_clear_error();
+            }
+        }
+        X509_free(cert);
+    }
+    if (disallowed) {
+        CertCloseStore(disallowed, 0);
+    }
+    CertCloseStore(root_store, 0);
+    return added > 0 ? 1 : 0;
+}
+#elif defined(__APPLE__)
+static int default_roots(SSL_CTX *ctx) {
+    return SSL_CTX_load_verify_locations(ctx, "/etc/ssl/cert.pem", NULL);
+}
+#else
+static int default_roots(SSL_CTX *ctx) {
+    static const char *const paths[] = {
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (access(paths[i], R_OK) == 0) {
+            if (SSL_CTX_load_verify_locations(ctx, paths[i], NULL) == 1) {
+                return 1;
+            }
+            ERR_clear_error();
+        }
+    }
+    return SSL_CTX_set_default_verify_paths(ctx);
+}
+#endif
 
 static int prepare_ssl(
     ftls_conn *c,
@@ -839,8 +980,11 @@ static int prepare_ssl(
     size_t ca_pem_len,
     const uint8_t *alpn,
     size_t alpn_len,
+    uint64_t tls_1_3_only,
+    int cap_tls12,
     uint8_t *err,
     size_t err_cap) {
+    ERR_clear_error();
     if (host_len == 0 || host_len > 253 || alpn_len > 255 || (alpn_len > 0 && !alpn)) {
         set_err(err, err_cap, "invalid TLS arguments");
         return -FTLS_INVALID;
@@ -853,15 +997,42 @@ static int prepare_ssl(
     if (!ctx) {
         char msg[512];
         describe_ssl_error(NULL, SSL_ERROR_SSL, msg, sizeof(msg));
-        set_err(err, err_cap, "failed to create OpenSSL context: %s", msg);
+        set_err(err, err_cap, "failed to create TLS context: %s", msg);
         return -FTLS_TLS;
     }
     SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_TICKET);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, verify_chain_cb);
     SSL_CTX_set_verify_depth(ctx, 10);
-    if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
-        set_err(err, err_cap, "failed to require TLS 1.2 or newer");
+
+    uint16_t min_proto = (tls_1_3_only != 0) ? TLS1_3_VERSION : TLS1_2_VERSION;
+    if (SSL_CTX_set_min_proto_version(ctx, min_proto) != 1) {
+        set_err(err, err_cap, "failed to set minimum TLS protocol version");
+        SSL_CTX_free(ctx);
+        return -FTLS_TLS;
+    }
+    if (cap_tls12) {
+        if (SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION) != 1) {
+            set_err(err, err_cap, "failed to cap TDS 7.4 TLS upgrade at TLS 1.2");
+            SSL_CTX_free(ctx);
+            return -FTLS_TLS;
+        }
+    }
+    if (SSL_CTX_set_ciphersuites(ctx, FTLS_TLS13_CIPHERSUITES) != 1) {
+        set_err(err, err_cap, "failed to configure TLS 1.3 cipher suites");
+        SSL_CTX_free(ctx);
+        return -FTLS_TLS;
+    }
+    if (SSL_CTX_set_strict_cipher_list(ctx, FTLS_TLS12_CIPHERS) != 1) {
+        set_err(err, err_cap, "failed to configure forward-secret AEAD TLS 1.2 ciphers");
+        SSL_CTX_free(ctx);
+        return -FTLS_TLS;
+    }
+    int groups_ok = cap_tls12
+        ? SSL_CTX_set1_group_ids(ctx, FTLS_TLS12_GROUPS, sizeof(FTLS_TLS12_GROUPS) / sizeof(FTLS_TLS12_GROUPS[0]))
+        : SSL_CTX_set1_group_ids(ctx, FTLS_PQ_GROUPS, sizeof(FTLS_PQ_GROUPS) / sizeof(FTLS_PQ_GROUPS[0]));
+    if (groups_ok != 1) {
+        set_err(err, err_cap, "failed to configure TLS key exchange groups");
         SSL_CTX_free(ctx);
         return -FTLS_TLS;
     }
@@ -894,7 +1065,7 @@ static int prepare_ssl(
     if (!ssl) {
         char msg[512];
         describe_ssl_error(NULL, SSL_ERROR_SSL, msg, sizeof(msg));
-        set_err(err, err_cap, "failed to create OpenSSL connection: %s", msg);
+        set_err(err, err_cap, "failed to create TLS connection: %s", msg);
         return -FTLS_TLS;
     }
     if (SSL_set_tlsext_host_name(ssl, host_c) != 1) {
@@ -902,13 +1073,14 @@ static int prepare_ssl(
         SSL_free(ssl);
         return -FTLS_TLS;
     }
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    if (!param || X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_TRUSTED_FIRST) != 1) {
+        set_err(err, err_cap, "failed to configure TLS verification flags");
+        SSL_free(ssl);
+        return -FTLS_TLS;
+    }
     SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
-#if OPENSSL_VERSION_MAJOR >= 4
-    int host_ok = SSL_set1_dnsname(ssl, host_c);
-#else
-    int host_ok = SSL_set1_host(ssl, host_c);
-#endif
-    if (host_ok != 1) {
+    if (SSL_set1_host(ssl, host_c) != 1) {
         set_err(err, err_cap, "failed to set TLS hostname verification");
         SSL_free(ssl);
         return -FTLS_TLS;
@@ -928,6 +1100,7 @@ static int prepare_ssl(
     c->ssl = ssl;
     c->rbio = rbio;
     c->wbio = wbio;
+    ERR_clear_error();
     return FTLS_OK;
 }
 
@@ -940,6 +1113,7 @@ static uint64_t connect_impl(
     const uint8_t *alpn,
     size_t alpn_len,
     uint64_t require_alpn,
+    uint64_t tls_1_3_only,
     uint64_t handshake_timeout_ms,
     uint64_t io_timeout_ms,
     uint8_t *err,
@@ -947,6 +1121,7 @@ static uint64_t connect_impl(
     uint8_t *err_kind,
     size_t err_kind_cap) {
     clear_err(err, err_cap);
+    ERR_clear_error();
     ftls_socket fd = (ftls_socket)raw_fd;
     ftls_conn *c = (ftls_conn *)calloc(1, sizeof(*c));
     if (!c) {
@@ -970,7 +1145,7 @@ static uint64_t connect_impl(
     }
     if (fd == FTLS_BAD_SOCKET || !valid_host_bytes(host, host_len) || handshake_timeout_ms == 0 ||
         io_timeout_ms == 0 || (ca_pem_len > 0 && !ca_pem) || alpn_len > 255 ||
-        (alpn_len > 0 && !alpn) || require_alpn > 1u) {
+        (alpn_len > 0 && !alpn) || require_alpn > 1u || tls_1_3_only > 1u) {
         set_err(err, err_cap, "invalid TLS connect arguments");
         set_kind(err_kind, err_kind_cap, FTLS_INVALID);
         conn_fail(c);
@@ -984,7 +1159,8 @@ static uint64_t connect_impl(
         free(c);
         return 0;
     }
-    int prc = prepare_ssl(c, host, host_len, ca_pem, ca_pem_len, alpn, alpn_len, err, err_cap);
+    int prc = prepare_ssl(c, host, host_len, ca_pem, ca_pem_len, alpn, alpn_len,
+                          tls_1_3_only, 0, err, err_cap);
     if (prc != FTLS_OK) {
         set_kind(err_kind, err_kind_cap, -prc);
         conn_fail(c);
@@ -999,12 +1175,13 @@ static uint64_t connect_impl(
         free(c);
         return 0;
     }
-    int post = check_client_post_handshake(c, alpn, alpn_len, require_alpn, err, err_cap);
+    int post = check_client_post_handshake(c, alpn, alpn_len, require_alpn, tls_1_3_only, err, err_cap);
     if (post != 0) {
         set_kind(err_kind, err_kind_cap, -post);
         free(c);
         return 0;
     }
+    ERR_clear_error();
     set_kind(err_kind, err_kind_cap, FTLS_OK);
     return (uint64_t)(uintptr_t)c;
 }
@@ -1025,6 +1202,7 @@ static uint64_t upgrade_impl(
     uint8_t *err_kind,
     size_t err_kind_cap) {
     clear_err(err, err_cap);
+    ERR_clear_error();
     ftls_conn *c = conn_of(handle);
     if (!c) {
         set_err(err, err_cap, "invalid TCP stream handle");
@@ -1048,18 +1226,12 @@ static uint64_t upgrade_impl(
         return 0;
     }
     c->io_timeout_ms = io_timeout_ms;
-    int prc = prepare_ssl(c, host, host_len, ca_pem, ca_pem_len, alpn, alpn_len, err, err_cap);
-    if (prc != FTLS_OK) {
-        set_kind(err_kind, err_kind_cap, -prc);
-        conn_fail(c);
-        free(c);
-        return 0;
-    }
     // MS-TDS 7.x STARTTLS upgrade uses TLS 1.2 maximum; TLS 1.3
     // post-handshake session tickets are not part of TDS-framed handshakes.
-    if (SSL_set_max_proto_version(c->ssl, TLS1_2_VERSION) != 1) {
-        set_err(err, err_cap, "failed to cap TDS 7.4 TLS upgrade at TLS 1.2");
-        set_kind(err_kind, err_kind_cap, FTLS_TLS);
+    int prc = prepare_ssl(c, host, host_len, ca_pem, ca_pem_len, alpn, alpn_len,
+                          0u, 1, err, err_cap);
+    if (prc != FTLS_OK) {
+        set_kind(err_kind, err_kind_cap, -prc);
         conn_fail(c);
         free(c);
         return 0;
@@ -1074,12 +1246,13 @@ static uint64_t upgrade_impl(
         return 0;
     }
     c->tds_framing = 0;
-    int post = check_client_post_handshake(c, alpn, alpn_len, require_alpn, err, err_cap);
+    int post = check_client_post_handshake(c, alpn, alpn_len, require_alpn, 0u, err, err_cap);
     if (post != 0) {
         set_kind(err_kind, err_kind_cap, -post);
         free(c);
         return 0;
     }
+    ERR_clear_error();
     set_kind(err_kind, err_kind_cap, FTLS_OK);
     return handle;
 }
@@ -1093,6 +1266,7 @@ uint64_t fang_tls_connect(
     const uint8_t *alpn,
     size_t alpn_len,
     uint64_t require_alpn,
+    uint64_t tls_1_3_only,
     uint64_t handshake_timeout_ms,
     uint64_t io_timeout_ms,
     uint8_t *err,
@@ -1108,6 +1282,7 @@ uint64_t fang_tls_connect(
         alpn,
         alpn_len,
         require_alpn,
+        tls_1_3_only,
         handshake_timeout_ms,
         io_timeout_ms,
         err,
@@ -1510,20 +1685,24 @@ int64_t fang_tls_rs256_sign(
     uint8_t *err,
     size_t err_cap) {
     clear_err(err, err_cap);
+    ERR_clear_error();
     if (!key_pem || key_len == 0 || (message_len > 0 && !message) || !out || out_cap == 0) {
         return crypto_fail(err, err_cap, FTLS_INVALID, "invalid RS256 signing arguments");
     }
     EVP_PKEY *pkey = load_private_key_pem(key_pem, key_len);
     if (!pkey) {
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_INVALID, "invalid RSA private key PEM");
     }
-    if (EVP_PKEY_is_a(pkey, "RSA") != 1) {
+    if (EVP_PKEY_base_id(pkey) != EVP_PKEY_RSA) {
         EVP_PKEY_free(pkey);
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_INVALID, "private key is not RSA");
     }
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) {
         EVP_PKEY_free(pkey);
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_OOM, "out of memory");
     }
     const uint8_t *msg = message_len > 0 ? message : (const uint8_t *)"";
@@ -1536,6 +1715,7 @@ int64_t fang_tls_rs256_sign(
     } else if (sig_len > out_cap) {
         set_err(err, err_cap, "RS256 output buffer too small");
     } else if (EVP_DigestSign(ctx, out, &sig_len, msg, message_len) != 1) {
+        OPENSSL_cleanse(out, out_cap);
         set_err(err, err_cap, "RS256 signing failed");
     } else {
         result = (int64_t)sig_len;
@@ -1556,20 +1736,24 @@ int64_t fang_tls_rs256_verify(
     uint8_t *err,
     size_t err_cap) {
     clear_err(err, err_cap);
+    ERR_clear_error();
     if (!pub_pem || pub_len == 0 || (message_len > 0 && !message) || !signature || sig_len == 0) {
         return crypto_fail(err, err_cap, FTLS_INVALID, "invalid RS256 verification arguments");
     }
     EVP_PKEY *pkey = load_public_key_pem(pub_pem, pub_len);
     if (!pkey) {
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_INVALID, "invalid RSA public key PEM");
     }
-    if (EVP_PKEY_is_a(pkey, "RSA") != 1) {
+    if (EVP_PKEY_base_id(pkey) != EVP_PKEY_RSA) {
         EVP_PKEY_free(pkey);
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_INVALID, "public key is not RSA");
     }
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) {
         EVP_PKEY_free(pkey);
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_OOM, "out of memory");
     }
     const uint8_t *msg = message_len > 0 ? message : (const uint8_t *)"";
@@ -1600,14 +1784,17 @@ int64_t fang_tls_sha256(
     uint8_t *err,
     size_t err_cap) {
     clear_err(err, err_cap);
+    ERR_clear_error();
     if ((data_len > 0 && !data) || !out || out_cap < 32u) {
         return crypto_fail(err, err_cap, FTLS_INVALID, "invalid SHA-256 arguments");
     }
     const uint8_t *input = data_len > 0 ? data : (const uint8_t *)"";
     unsigned int md_len = 0;
     if (EVP_Digest(input, data_len, out, &md_len, EVP_sha256(), NULL) != 1 || md_len != 32u) {
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_CRYPTO, "SHA-256 digest failed");
     }
+    ERR_clear_error();
     return (int64_t)md_len;
 }
 
@@ -1619,28 +1806,34 @@ int64_t fang_tls_rsa_public_key_der(
     uint8_t *err,
     size_t err_cap) {
     clear_err(err, err_cap);
+    ERR_clear_error();
     if (!key_pem || key_len == 0 || !out || out_cap == 0) {
         return crypto_fail(err, err_cap, FTLS_INVALID, "invalid RSA public key DER arguments");
     }
     EVP_PKEY *pkey = load_private_key_pem(key_pem, key_len);
     if (!pkey) {
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_INVALID, "invalid RSA private key PEM");
     }
-    if (EVP_PKEY_is_a(pkey, "RSA") != 1) {
+    if (EVP_PKEY_base_id(pkey) != EVP_PKEY_RSA) {
         EVP_PKEY_free(pkey);
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_INVALID, "private key is not RSA");
     }
     unsigned char *der = NULL;
     int len = i2d_PUBKEY(pkey, &der);
     EVP_PKEY_free(pkey);
     if (len <= 0 || !der) {
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_CRYPTO, "failed to encode RSA public key DER");
     }
     if ((size_t)len > out_cap) {
         OPENSSL_free(der);
+        ERR_clear_error();
         return crypto_fail(err, err_cap, FTLS_INVALID, "RSA public key output buffer too small");
     }
     memcpy(out, der, (size_t)len);
     OPENSSL_free(der);
+    ERR_clear_error();
     return (int64_t)len;
 }
