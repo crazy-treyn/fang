@@ -7,7 +7,7 @@
 /// secrets from diagnostics.
 Package {
     name: "fang.bigquery"
-    version: "0.1.0"
+    version: "0.1.5"
     caps: [.Clock, .Net]
     test_caps: [.Fs]
     deps: [

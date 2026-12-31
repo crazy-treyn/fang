@@ -9,9 +9,11 @@
 //   - Blood's std.sys.Net/Dns/Clock dial TCP with deadlines and pass the owned
 //     socket descriptor and remaining handshake budget to this bridge.
 //   - OpenSSL performs chain, hostname (SAN, no CN fallback), SNI and ALPN
-//     verification. The TDS entry point requires ALPN "tds/8.0"; the separate
-//     HTTPS entry point requires ALPN "http/1.1". There is no trust bypass,
-//     no plaintext fallback and no downgrade option.
+//     verification. When an ALPN protocol is supplied, the client always offers
+//     it in ClientHello; callers control whether server ALPN echo is mandatory
+//     (`require_alpn=1`) or whether verified TLS 1.2/1.3 without an ALPN echo
+//     is accepted (`require_alpn=0`, still rejecting any mismatched ALPN).
+//     There is no trust bypass, no plaintext fallback and no TLS downgrade.
 //   - Memory BIOs plus explicit non-blocking recv/send keep every socket write
 //     inside our deadline loop and avoid SIGPIPE on Linux (`MSG_NOSIGNAL`).
 //   - Each handle is a single connection. Fatal errors fail closed and release
@@ -787,14 +789,20 @@ static int check_client_post_handshake(
     ftls_conn *c,
     const uint8_t *expected_alpn,
     size_t expected_alpn_len,
+    uint64_t require_alpn,
     uint8_t *err,
     size_t err_cap) {
     if (expected_alpn_len > 0) {
         const unsigned char *alpn = NULL;
         unsigned int alpn_len = 0;
         SSL_get0_alpn_selected(c->ssl, &alpn, &alpn_len);
-        if (alpn_len != expected_alpn_len || !alpn ||
-            CRYPTO_memcmp(alpn, expected_alpn, expected_alpn_len) != 0) {
+        if (alpn_len > 0) {
+            if (alpn_len != expected_alpn_len || !alpn ||
+                CRYPTO_memcmp(alpn, expected_alpn, expected_alpn_len) != 0) {
+                return fail_with(c, FTLS_PROTOCOL, err, err_cap,
+                                 "server negotiated an unexpected ALPN protocol");
+            }
+        } else if (require_alpn != 0) {
             return fail_with(c, FTLS_PROTOCOL, err, err_cap,
                              "server did not negotiate the required ALPN protocol");
         }
@@ -931,6 +939,7 @@ static uint64_t connect_impl(
     size_t ca_pem_len,
     const uint8_t *alpn,
     size_t alpn_len,
+    uint64_t require_alpn,
     uint64_t handshake_timeout_ms,
     uint64_t io_timeout_ms,
     uint8_t *err,
@@ -961,7 +970,7 @@ static uint64_t connect_impl(
     }
     if (fd == FTLS_BAD_SOCKET || !valid_host_bytes(host, host_len) || handshake_timeout_ms == 0 ||
         io_timeout_ms == 0 || (ca_pem_len > 0 && !ca_pem) || alpn_len > 255 ||
-        (alpn_len > 0 && !alpn)) {
+        (alpn_len > 0 && !alpn) || require_alpn > 1u) {
         set_err(err, err_cap, "invalid TLS connect arguments");
         set_kind(err_kind, err_kind_cap, FTLS_INVALID);
         conn_fail(c);
@@ -990,7 +999,7 @@ static uint64_t connect_impl(
         free(c);
         return 0;
     }
-    int post = check_client_post_handshake(c, alpn, alpn_len, err, err_cap);
+    int post = check_client_post_handshake(c, alpn, alpn_len, require_alpn, err, err_cap);
     if (post != 0) {
         set_kind(err_kind, err_kind_cap, -post);
         free(c);
@@ -1008,6 +1017,7 @@ static uint64_t upgrade_impl(
     size_t ca_pem_len,
     const uint8_t *alpn,
     size_t alpn_len,
+    uint64_t require_alpn,
     uint64_t handshake_timeout_ms,
     uint64_t io_timeout_ms,
     uint8_t *err,
@@ -1030,7 +1040,7 @@ static uint64_t upgrade_impl(
     }
     if (c->ssl || !c->fd_open || c->failed || !valid_host_bytes(host, host_len) ||
         handshake_timeout_ms == 0 || io_timeout_ms == 0 || (ca_pem_len > 0 && !ca_pem) ||
-        alpn_len > 255 || (alpn_len > 0 && !alpn)) {
+        alpn_len > 255 || (alpn_len > 0 && !alpn) || require_alpn > 1u) {
         set_err(err, err_cap, "invalid TLS upgrade arguments");
         set_kind(err_kind, err_kind_cap, FTLS_INVALID);
         conn_fail(c);
@@ -1064,7 +1074,7 @@ static uint64_t upgrade_impl(
         return 0;
     }
     c->tds_framing = 0;
-    int post = check_client_post_handshake(c, alpn, alpn_len, err, err_cap);
+    int post = check_client_post_handshake(c, alpn, alpn_len, require_alpn, err, err_cap);
     if (post != 0) {
         set_kind(err_kind, err_kind_cap, -post);
         free(c);
@@ -1082,6 +1092,7 @@ uint64_t fang_tls_connect(
     size_t ca_pem_len,
     const uint8_t *alpn,
     size_t alpn_len,
+    uint64_t require_alpn,
     uint64_t handshake_timeout_ms,
     uint64_t io_timeout_ms,
     uint8_t *err,
@@ -1096,6 +1107,7 @@ uint64_t fang_tls_connect(
         ca_pem_len,
         alpn,
         alpn_len,
+        require_alpn,
         handshake_timeout_ms,
         io_timeout_ms,
         err,
@@ -1112,6 +1124,7 @@ uint64_t fang_tls_upgrade(
     size_t ca_pem_len,
     const uint8_t *alpn,
     size_t alpn_len,
+    uint64_t require_alpn,
     uint64_t handshake_timeout_ms,
     uint64_t io_timeout_ms,
     uint8_t *err,
@@ -1126,6 +1139,7 @@ uint64_t fang_tls_upgrade(
         ca_pem_len,
         alpn,
         alpn_len,
+        require_alpn,
         handshake_timeout_ms,
         io_timeout_ms,
         err,

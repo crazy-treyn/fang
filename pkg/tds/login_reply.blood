@@ -13,6 +13,8 @@ pub const LOGIN_REPLY_TOKEN_INFO: u8 = TOKEN_INFO
 pub const LOGIN_REPLY_TOKEN_LOGINACK: u8 = TOKEN_LOGINACK
 pub const LOGIN_REPLY_TOKEN_FEATUREEXTACK: u8 = TOKEN_FEATUREEXTACK
 pub const LOGIN_REPLY_TOKEN_ENVCHANGE: u8 = TOKEN_ENVCHANGE
+pub const LOGIN_REPLY_TOKEN_SESSIONSTATE: u8 = TOKEN_SESSIONSTATE
+pub const LOGIN_REPLY_TOKEN_FEDAUTHINFO: u8 = TOKEN_FEDAUTHINFO
 pub const LOGIN_REPLY_TOKEN_DONE: u8 = TOKEN_DONE
 
 /// FEDAUTH FeatureId and the FEATUREEXTACK option terminator.
@@ -153,9 +155,8 @@ priv fn login_reply_parse_done(
 priv fn login_reply_parse_feature_ack(
     src: [u8],
     mut at: u64,
-    token_at: u64,
     expect: LoginReplyExpectations,
-) -> (LoginFedAuthAck, u64) fails { LoginReplyError } {
+) -> (Option<LoginFedAuthAck>, u64) fails { LoginReplyError } {
     let saw_fedauth = false
     let nonce_echoed = false
     let data_bytes: u64 = 0
@@ -222,10 +223,12 @@ priv fn login_reply_parse_feature_ack(
         data_bytes = length
         saw_fedauth = true
     }
-    if !saw_fedauth {
-        fail LoginReplyError { kind: .MissingFedAuthAck, at: token_at }
+    let ack: Option<LoginFedAuthAck> = if saw_fedauth {
+        .Some(LoginFedAuthAck { nonce_echoed, data_bytes })
+    } else {
+        .None
     }
-    (LoginFedAuthAck { nonce_echoed, data_bytes }, at)
+    (ack, at)
 }
 
 priv fn login_reply_validate_done(done: LoginDone, at: u64) fails { LoginReplyError } {
@@ -274,6 +277,8 @@ pub fn login_reply_decode(
 
     let login_ack: Option<LoginAck> = .None
     let fed_auth_ack: Option<LoginFedAuthAck> = .None
+    let saw_feature_ext_ack = false
+    let feature_ext_ack_at: u64 = 0
     let done: Option<LoginDone> = .None
     let done_at: u64 = 0
     let errors: Vec<ServerMessage> = []
@@ -339,13 +344,15 @@ pub fn login_reply_decode(
                 if login_ack is .None {
                     fail LoginReplyError { kind: .FeatureExtAckBeforeLoginAck, at: token_at }
                 }
-                if fed_auth_ack is .Some(_) {
+                if saw_feature_ext_ack {
                     fail LoginReplyError { kind: .DuplicateFeatureExtAck, at: token_at }
                 }
-                let parsed = login_reply_parse_feature_ack(src, mut at, token_at, expect)?
+                let parsed = login_reply_parse_feature_ack(src, mut at, expect)?
                 let (ack, next) = parsed
                 at = next
-                fed_auth_ack = .Some(ack)
+                saw_feature_ext_ack = true
+                feature_ext_ack_at = token_at
+                fed_auth_ack = ack
             }
             TOKEN_ENVCHANGE => {
                 let parsed = try {
@@ -356,9 +363,6 @@ pub fn login_reply_decode(
                 let (change, next) = parsed
                 at = next
                 if change.route is .Some(route) {
-                    if login_ack is .None {
-                        fail LoginReplyError { kind: .RoutingBeforeLoginAck, at: token_at }
-                    }
                     if saw_routing {
                         fail LoginReplyError { kind: .MultipleRouting, at: token_at }
                     }
@@ -378,6 +382,22 @@ pub fn login_reply_decode(
                     transaction_descriptor = 0u64
                 }
                 env_changes.push(change)
+            }
+            TOKEN_SESSIONSTATE => {
+                let next = try {
+                    skip_session_state_token(src, mut at, src.len())?
+                } catch {
+                    e => fail login_reply_from_token(e),
+                }
+                at = next
+            }
+            TOKEN_FEDAUTHINFO => {
+                let next = try {
+                    skip_fedauthinfo_token(src, mut at, src.len())?
+                } catch {
+                    e => fail login_reply_from_token(e),
+                }
+                at = next
             }
             TOKEN_DONE => {
                 let parsed = login_reply_parse_done(src, at)?
@@ -414,18 +434,32 @@ pub fn login_reply_decode(
     }
 
     login_reply_validate_done(final_done, done_at)?
+    if routing is .Some(route) {
+        return LoginReply {
+            outcome: LoginReplyOutcome.Routing(route),
+            login_ack,
+            fed_auth_ack,
+            done: final_done,
+            errors,
+            info,
+            env_changes,
+            packet_size,
+            transaction_descriptor,
+        }
+    }
     if login_ack is .None {
         fail LoginReplyError { kind: .MissingLoginAck, at: src.len() }
     }
-    if expect.require_fedauth && fed_auth_ack is .None {
-        fail LoginReplyError { kind: .MissingFeatureExtAck, at: src.len() }
-    }
-    let outcome = match routing {
-        .Some(route) => LoginReplyOutcome.Routing(route),
-        .None => LoginReplyOutcome.Authenticated,
+    if expect.require_fedauth {
+        if !saw_feature_ext_ack {
+            fail LoginReplyError { kind: .MissingFeatureExtAck, at: src.len() }
+        }
+        if fed_auth_ack is .None {
+            fail LoginReplyError { kind: .MissingFedAuthAck, at: feature_ext_ack_at }
+        }
     }
     LoginReply {
-        outcome,
+        outcome: LoginReplyOutcome.Authenticated,
         login_ack,
         fed_auth_ack,
         done: final_done,

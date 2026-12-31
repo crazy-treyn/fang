@@ -1,13 +1,13 @@
 /// Verified OpenSSL 3/4 TLS 1.2/1.3 transport for fang drivers.
 ///
-/// Modes: TLS-first verified connect (SNI, chain + SAN hostname, optional
-/// ALPN), TDS 7.4 STARTTLS-style upgrade over a raw TCP stream with TDS
-/// PRELOGIN-framed TLS handshake records, verified HTTPS/1.1 requests, and
+/// Modes: TLS-first verified connect (SNI, chain + SAN hostname, configurable
+/// ALPN enforcement), TDS 7.4 STARTTLS-style upgrade over a raw TCP stream with
+/// TDS PRELOGIN-framed TLS handshake records, verified HTTPS/1.1 requests, and
 /// OpenSSL RS256/SHA-256 crypto helpers. Fail-closed by default; no trust or
 /// hostname verification bypass exists.
 Package {
     name: "fang.tls"
-    version: "0.1.0"
+    version: "0.1.5"
     caps: [.Clock, .Net]
     test_caps: [.Fs, .Process]
     ffi: Ffi {

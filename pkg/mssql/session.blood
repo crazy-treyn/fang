@@ -21,12 +21,18 @@ priv linear enum EstablishOutcome {
         packet_size: u64,
         txn_descriptor: u64,
         database: str,
+        version: fang.tds.Version,
     }
     Redirect {
         server: str,
         port: u16,
         database: Option<str>,
     }
+}
+
+priv struct Tds74Prelogin {
+    protection: fang.tds.ChannelProtection
+    fabric: Option<fang.tds.FabricSession>
 }
 
 priv const DEFAULT_PACKET: u64 = 4096u64
@@ -41,6 +47,7 @@ priv fn tls_options(config: Config) -> fang.tls.Options {
     fang.tls.Options {
         connect_timeout_ms: config.limits.connect_timeout_ms,
         io_timeout_ms: config.limits.io_timeout_ms,
+        require_alpn: config.require_alpn,
     }
 }
 
@@ -115,7 +122,7 @@ priv fn encode_entra_login_payload(
                 server_name: host.clone(),
                 database: database.clone(),
             }
-            fang.tds.encode_fabric_login7(session, token, options) catch {
+            fang.tds.encode_entra_login7(session, token, options) catch {
                 e => fail map_login7_error(e),
             }
         }
@@ -141,6 +148,7 @@ priv fn finish_login(
     database: str,
     reply_payload: [u8],
     require_fedauth: bool,
+    version: fang.tds.Version,
 ) -> EstablishOutcome needs { fang.tls.FangTls } fails { fang.core.Error } {
     let expectations = fang.tds.LoginReplyExpectations {
         client_nonce: .None,
@@ -164,6 +172,7 @@ priv fn finish_login(
             packet_size,
             txn_descriptor,
             database: database.clone(),
+            version,
         }
         .Routing(route) => {
             transport_close(move transport)
@@ -189,6 +198,13 @@ priv fn establish_tds74(
 ) -> EstablishOutcome
     needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { fang.core.Error } {
+    let is_entra = match config.auth {
+        .EntraToken { .. } => true,
+        .Sql { .. } => false,
+    }
+    if is_entra && config.encryption != .MandatoryTds74 {
+        fail fang.core.Error.new(.InvalidConfig, "Entra token authentication requires StrictTds8 or MandatoryTds74")
+    }
     let policy: fang.tds.EncryptionPolicy = match config.encryption {
         .MandatoryTds74 => .Mandatory,
         .OptionalTds74 => .Optional,
@@ -197,24 +213,50 @@ priv fn establish_tds74(
     let stream = fang.tls.connect_tcp(host, port, tls_options(config)) catch {
         e => fail map_tls_error(e),
     }
-    let prelogin_result: Result<fang.tds.PreloginSession, fang.core.Error> = try {
-        let request = fang.tds.sql_auth_request(policy, fang.tds.CLIENT_VERSION, 0u32)
-        let request_payload = encode_request_payload(request)?
-        plain_send_frame(
-            mut stream,
-            .PreLogin,
-            request_payload.view_of(),
-            DEFAULT_PACKET,
-            .Tds74,
-            config.limits,
-        )?
-        let response_payload = plain_recv_message(mut stream, DEFAULT_PACKET, .Tds74, config.limits)?
-        let response = decode_prelogin_payload(response_payload.view_of())?
-        let validate_request = fang.tds.sql_auth_request(policy, fang.tds.CLIENT_VERSION, 0u32)
-        let session = fang.tds.validate_sql_prelogin(policy, validate_request, response) catch {
-            e => fail map_prelogin_error(e),
+    let prelogin_result: Result<Tds74Prelogin, fang.core.Error> = try {
+        if is_entra {
+            let request = fang.tds.fabric_entra_request(.Mandatory, fang.tds.CLIENT_VERSION, 0u32)
+            let request_payload = encode_request_payload(request)?
+            plain_send_frame(
+                mut stream,
+                .PreLogin,
+                request_payload.view_of(),
+                DEFAULT_PACKET,
+                .Tds74,
+                config.limits,
+            )?
+            let response_payload = plain_recv_message(mut stream, DEFAULT_PACKET, .Tds74, config.limits)?
+            let response = decode_prelogin_payload(response_payload.view_of())?
+            let validate_request = fang.tds.fabric_entra_request(.Mandatory, fang.tds.CLIENT_VERSION, 0u32)
+            let fabric_session = fang.tds.validate_fabric_entra(.Mandatory, validate_request, response) catch {
+                e => fail map_prelogin_error(e),
+            }
+            .Ok(Tds74Prelogin {
+                protection: fabric_session.protection,
+                fabric: .Some(fabric_session),
+            })
+        } else {
+            let request = fang.tds.sql_auth_request(policy, fang.tds.CLIENT_VERSION, 0u32)
+            let request_payload = encode_request_payload(request)?
+            plain_send_frame(
+                mut stream,
+                .PreLogin,
+                request_payload.view_of(),
+                DEFAULT_PACKET,
+                .Tds74,
+                config.limits,
+            )?
+            let response_payload = plain_recv_message(mut stream, DEFAULT_PACKET, .Tds74, config.limits)?
+            let response = decode_prelogin_payload(response_payload.view_of())?
+            let validate_request = fang.tds.sql_auth_request(policy, fang.tds.CLIENT_VERSION, 0u32)
+            let session = fang.tds.validate_sql_prelogin(policy, validate_request, response) catch {
+                e => fail map_prelogin_error(e),
+            }
+            .Ok(Tds74Prelogin {
+                protection: session.protection,
+                fabric: .None,
+            })
         }
-        .Ok(session)
     } catch {
         e => .Err(e),
     }
@@ -243,10 +285,26 @@ priv fn establish_tds74(
             fail fang.core.Error.new(.Protocol, "unexpected TDS 8.0 protection on TDS 7.4 connection")
         }
     }
-    let login_payload = encode_sql_login_payload(config, host, database) catch {
-        e => {
-            transport_close(move transport)
-            fail e
+    let login_payload = if is_entra {
+        let fabric_session = match prelogin.fabric {
+            .Some(s) => s,
+            .None => {
+                transport_close(move transport)
+                fail fang.core.Error.new(.Protocol, "missing validated Entra PRELOGIN session")
+            }
+        }
+        encode_entra_login_payload(config, host, database, fabric_session) catch {
+            e => {
+                transport_close(move transport)
+                fail e
+            }
+        }
+    } else {
+        encode_sql_login_payload(config, host, database) catch {
+            e => {
+                transport_close(move transport)
+                fail e
+            }
         }
     }
     let login_frame = encode_frame(
@@ -264,7 +322,7 @@ priv fn establish_tds74(
     let active = transport_write_packets_keep(move transport, login_frame.view_of(), DEFAULT_PACKET)?
     let received = recv_message_keep(move active, DEFAULT_PACKET, .Tds74, config.limits)?
     let RecvKeep { transport: ready, payload } = received
-    finish_login(move ready, config, database, payload.view_of(), false)?
+    finish_login(move ready, config, database, payload.view_of(), is_entra, .Tds74)?
 }
 
 priv fn establish_strict(
@@ -272,9 +330,11 @@ priv fn establish_strict(
     host: str,
     port: u16,
     database: str,
+    mut credentials_sent: bool,
 ) -> EstablishOutcome
     needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { fang.core.Error } {
+    credentials_sent = false
     let is_entra = match config.auth {
         .EntraToken { .. } => true,
         .Sql { .. } => false,
@@ -319,6 +379,7 @@ priv fn establish_strict(
                 fail e
             }
         }
+        credentials_sent = true
         let active2 = send_frame_keep(
             move after_prelogin,
             .Login7,
@@ -329,7 +390,7 @@ priv fn establish_strict(
         )?
         let received2 = recv_message_keep(move active2, DEFAULT_PACKET, .Tds80, config.limits)?
         let RecvKeep { transport: ready, payload: reply_payload } = received2
-        finish_login(move ready, config, database, reply_payload.view_of(), true)?
+        finish_login(move ready, config, database, reply_payload.view_of(), true, .Tds80)?
     } else {
         let validate_request = fang.tds.sql_auth_request(.Strict, fang.tds.CLIENT_VERSION, 0u32)
         let _session = fang.tds.validate_sql_prelogin(.Strict, validate_request, response) catch {
@@ -344,6 +405,7 @@ priv fn establish_strict(
                 fail e
             }
         }
+        credentials_sent = true
         let active2 = send_frame_keep(
             move after_prelogin,
             .Login7,
@@ -354,7 +416,55 @@ priv fn establish_strict(
         )?
         let received2 = recv_message_keep(move active2, DEFAULT_PACKET, .Tds80, config.limits)?
         let RecvKeep { transport: ready, payload: reply_payload } = received2
-        finish_login(move ready, config, database, reply_payload.view_of(), false)?
+        finish_login(move ready, config, database, reply_payload.view_of(), false, .Tds80)?
+    }
+}
+
+/// Positive allowlist of pre-auth TDS 8.0 handshake/ALPN/PRELOGIN failures
+/// that may safely fall back to `MandatoryTds74` before any credentials have
+/// been sent. Certificate verification failures, TLS < 1.2 rejections,
+/// timeouts, DNS/TCP connect failures, auth errors and routing errors never
+/// qualify for fallback.
+priv fn is_strict_preauth_fallback_error(e: fang.core.Error) -> bool {
+    match e.kind {
+        .Protocol => !e.message.contains("TLS version below 1.2")
+        .Connect => {
+            e.message.contains("TLS handshake")
+                || e.message.contains("TLS socket I/O")
+                || e.message.contains("before TDS reply completed")
+        }
+        .Tls => {
+            if e.message.contains("certificate") || e.message.contains("verify") {
+                return false
+            }
+            e.message.contains("no application protocol")
+                || e.message.contains("wrong version number")
+                || e.message.contains("packet length too long")
+                || e.message.contains("unknown protocol")
+                || e.message.contains("unexpected record")
+                || e.message.contains("handshake failure")
+        }
+        _ => false
+    }
+}
+
+priv fn config_as_mandatory_tds74(config: Config) -> Config {
+    let auth = match config.auth {
+        .Sql { user, password } => Auth.Sql { user: user.clone(), password: password.clone() },
+        .EntraToken { token } => Auth.EntraToken { token: token.clone() },
+    }
+    Config {
+        host: config.host.clone(),
+        port: config.port,
+        database: config.database.clone(),
+        auth,
+        encryption: .MandatoryTds74,
+        require_alpn: false,
+        ca_pem: config.ca_pem.clone(),
+        app_name: config.app_name.clone(),
+        follow_routing: config.follow_routing,
+        max_redirects: config.max_redirects,
+        limits: config.limits,
     }
 }
 
@@ -504,32 +614,51 @@ priv fn routing_host(server: str) -> str fails { fang.core.Error } {
     }
 }
 
-/// Open and authenticate a TDS session.
-///
-/// Follows ENVCHANGE routing redirects up to `config.max_redirects` when
-/// `config.follow_routing` is true, rejecting invalid targets and redirect
-/// loops. Every transport failure closes the connection before returning.
-pub fn open(config: Config) -> Session
+priv fn open_inner(config: Config, allow_mandatory_fallback: bool) -> Session
     needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { fang.core.Error } {
     config.check()?
+    if allow_mandatory_fallback && config.encryption != .StrictTds8 {
+        fail fang.core.Error.new(.InvalidConfig, "strict fallback requires StrictTds8 initial encryption")
+    }
     let host = config.host.clone()
     let port = config.port
     let database = config.database.clone()
     let visited: Set<str> = Set.new()
     let _ = visited.insert("$host:$port")
     let redirects: u32 = 0u32
+    let fell_back_to_mandatory = false
     loop {
-        let outcome = match config.encryption {
-            .StrictTds8 => establish_strict(config, host, port, database)?,
-            .MandatoryTds74 | .OptionalTds74 => establish_tds74(config, host, port, database)?,
+        let outcome = if config.encryption == .StrictTds8 && !fell_back_to_mandatory {
+            let credentials_sent = false
+            let attempt: Result<EstablishOutcome, fang.core.Error> = try {
+                .Ok(establish_strict(config, host, port, database, mut credentials_sent)?)
+            } catch {
+                e => .Err(e),
+            }
+            match move attempt {
+                .Ok(ok) => ok,
+                .Err(e) => {
+                    if allow_mandatory_fallback && !credentials_sent
+                        && is_strict_preauth_fallback_error(e)
+                    {
+                        fell_back_to_mandatory = true
+                        let mandatory = config_as_mandatory_tds74(config)
+                        establish_tds74(mandatory, host, port, database)?
+                    } else {
+                        fail e
+                    }
+                }
+            }
+        } else if fell_back_to_mandatory {
+            let mandatory = config_as_mandatory_tds74(config)
+            establish_tds74(mandatory, host, port, database)?
+        } else {
+            establish_tds74(config, host, port, database)?
         }
         match move outcome {
-            .Ready { transport, packet_size, txn_descriptor, database: active } => {
-                let version: fang.tds.Version = match config.encryption {
-                    .StrictTds8 => .Tds80,
-                    _ => .Tds74,
-                }
+            .Ready { transport, packet_size, txn_descriptor, database: active, version } => {
+                let _ = active
                 return Session {
                     transport,
                     packet_size,
@@ -563,6 +692,32 @@ pub fn open(config: Config) -> Session
                 }
             }
         }
+    }
+}
+
+/// Open and authenticate a TDS session.
+///
+/// Follows ENVCHANGE routing redirects up to `config.max_redirects` when
+/// `config.follow_routing` is true, rejecting invalid targets and redirect
+/// loops. Every transport failure closes the connection before returning and
+/// scrubs passwords and access tokens from diagnostics.
+pub fn open(config: Config) -> Session
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    open_inner(config, false) catch {
+        e => fail scrub_auth_error(e, config),
+    }
+}
+
+/// Open a TDS session attempting `StrictTds8` first, falling back to
+/// `MandatoryTds74` (verified TLS 1.2+ STARTTLS) ONLY if the initial TDS 8.0
+/// handshake fails before credentials are sent (never on certificate/SAN
+/// failures, timeouts, auth errors, or after LOGIN7).
+pub fn open_strict_or_mandatory(config: Config) -> Session
+    needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { fang.core.Error } {
+    open_inner(config, true) catch {
+        e => fail scrub_auth_error(e, config),
     }
 }
 

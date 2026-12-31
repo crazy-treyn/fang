@@ -839,3 +839,34 @@ test "result caps empty result sets and NBCROW null cell amplification" {
     let amp_err = rt_expect_error(amp.view_of(), fang.core.Limits { max_result_cells: 3u64 })
     assert amp_err.kind is .TooManyCells { .. }
 }
+
+test "result skips valid SESSIONSTATE token and rejects truncated or short SESSIONSTATE" {
+    let meta = rt_metadata([rt_col("n", 0x38u8, [], 1u16)])
+    let row = rt_row([rt_i32_bytes(42i64)])
+    let done = rt_done_token(RESULT_TOKEN_DONE, 0x0010u16, 0u16, 1u64)
+
+    let ss = std.bytes.Bytes.new()
+    ss.push_byte(RESULT_TOKEN_SESSIONSTATE)
+    ss.push_u32_le(9u32)
+    ss.push_u32_le(7u32) // SeqNo
+    ss.push_byte(0x01u8) // Status (fRecoverable)
+    ss.push_bytes([0x01u8, 0x02u8, 0xCAu8, 0xFEu8])
+    let ss_vec = ss.into_vec()
+
+    let stream = rt_concat([meta.clone(), row.clone(), ss_vec, done.clone()])
+    let batch = result_decode(stream.view_of(), fang.core.Limits {})?
+    assert batch.sets.len() == 1u64
+    assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+
+    // Truncated SESSIONSTATE fails closed.
+    let bad_trunc = [RESULT_TOKEN_SESSIONSTATE, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x02u8]
+    let e_trunc = rt_expect_error(bad_trunc, fang.core.Limits {})
+    assert e_trunc.kind is .MalformedToken { cause: .Truncated { .. } }
+
+    // Short (< 5 bytes) SESSIONSTATE fails closed.
+    let bad_short = [RESULT_TOKEN_SESSIONSTATE, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8]
+    let e_short = rt_expect_error(bad_short, fang.core.Limits {})
+    assert e_short.kind == ResultErrorKind.MalformedToken {
+        cause: .InvalidMessageLength { token: RESULT_TOKEN_SESSIONSTATE, length: 3u64 },
+    }
+}

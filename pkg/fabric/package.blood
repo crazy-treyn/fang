@@ -1,11 +1,13 @@
 /// Microsoft Fabric Warehouse driver layered over fang.mssql and fang.tds.
 ///
-/// Enforces strict TDS 8.0 with ALPN `tds/8.0` and Entra FEDAUTH tokens only,
-/// follows gateway routing redirects, classifies Fabric snapshot/transient
-/// errors, and provides bounded metadata and table-clone SQL helpers.
+/// Enforces verified TLS 1.2+ (TDS 8.0 strict with safe pre-auth fallback to
+/// TDS 7.4 mandatory STARTTLS, or explicit mode selection) and Entra FEDAUTH
+/// tokens only, follows gateway routing redirects, classifies Fabric
+/// snapshot/transient errors, and provides bounded metadata and table-clone
+/// SQL helpers.
 Package {
     name: "fang.fabric"
-    version: "0.1.0"
+    version: "0.1.5"
     caps: [.Clock, .Net]
     test_caps: [.Fs, .Process]
     deps: [

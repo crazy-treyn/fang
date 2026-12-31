@@ -337,37 +337,15 @@ pub fn encode_sql_login7(options: SqlLogin7Options) -> Vec<u8> fails { Login7Err
     out.into_vec()
 }
 
-/// Encode a Fabric/Entra LOGIN7 payload for a pre-acquired access token.
-///
-/// The encoder:
-/// - accepts only a validated `FabricSession` whose protection is TDS 8.0
-///   `TlsBeforeTds` (TLS established before PRELOGIN);
-/// - emits `TDSVersion = 0x08000000`, no username/password bytes, the
-///   Microsoft.Data.SqlClient canonical LOGIN7 flags, and `fExtension`;
-/// - encodes `access_token` as UTF-16LE bytes inside the FEDAUTH
-///   `SecurityToken` feature (`bFedAuthLibrary = 0x01`), with a DWORD byte
-///   length prefix and `fFedAuthEcho` from `session.fed_auth_echo`;
-/// - appends the 32-byte server nonce from `session.server_nonce` when
-///   PRELOGIN supplied one, and omits it otherwise;
-/// - returns only the LOGIN7 packet payload. Wrap it as packet type 0x10
-///   (Login7) through the packet/message layer.
-///
-/// Errors are fail-closed and never include the token or nonce bytes. The
-/// token must be non-empty, all named fields are bounded to 128 UTF-16 code
-/// units, packet size must be 512..=32767, and the total record must be at
-/// most 128K-1 bytes.
-pub fn encode_fabric_login7(
+/// Shared fail-closed encoder for Entra FEDAUTH SecurityToken LOGIN7 payloads
+/// (both TDS 8.0 `0x08000000` and TDS 7.4 `0x74000004`). Errors never include
+/// token or nonce bytes.
+priv fn encode_fedauth_login7_inner(
     session: FabricSession,
     access_token: str,
     options: Login7Options,
+    tds_version: u32,
 ) -> Vec<u8> fails { Login7Error } {
-    match session.protection {
-        .TlsBeforeTds => ()
-        .FullSessionTls | .LoginOnlyTls | .NoTls => {
-            fail Login7Error { kind: .NotStrictTls, at: 0 }
-        }
-    }
-
     let server_nonce_len: u64 = 0
     if session.server_nonce is .Some(nonce) {
         if nonce.len() != PRELOGIN_NONCE_LEN {
@@ -429,7 +407,7 @@ pub fn encode_fabric_login7(
 
     let out = std.bytes.Bytes.with_capacity(total)
     out.push_u32_le(total.to_u32())
-    out.push_u32_le(LOGIN7_TDS_VERSION_8_0)
+    out.push_u32_le(tds_version)
     out.push_u32_le(options.packet_size)
     out.push_u32_le(options.client_prog_ver)
     out.push_u32_le(options.client_pid)
@@ -486,6 +464,42 @@ pub fn encode_fabric_login7(
     out.into_vec()
 }
 
+/// Encode a strict TDS 8.0 Fabric/Entra LOGIN7 payload for a pre-acquired
+/// access token. Accepts only `ChannelProtection.TlsBeforeTds` and emits
+/// `TDSVersion = 0x08000000`. Use [[encode_entra_login7]] when supporting
+/// both TDS 8.0 strict and TDS 7.4 mandatory full-session TLS.
+pub fn encode_fabric_login7(
+    session: FabricSession,
+    access_token: str,
+    options: Login7Options,
+) -> Vec<u8> fails { Login7Error } {
+    match session.protection {
+        .TlsBeforeTds => encode_fedauth_login7_inner(session, access_token, options, LOGIN7_TDS_VERSION_8_0)?,
+        .FullSessionTls | .LoginOnlyTls | .NoTls => {
+            fail Login7Error { kind: .NotStrictTls, at: 0 }
+        }
+    }
+}
+
+/// Encode an Entra FEDAUTH SecurityToken LOGIN7 payload for a validated
+/// full-session TLS channel:
+/// - `TlsBeforeTds` (TDS 8.0 strict) emits `TDSVersion = 0x08000000`;
+/// - `FullSessionTls` (TDS 7.4 mandatory STARTTLS) emits `TDSVersion = 0x74000004`;
+/// - `LoginOnlyTls` and `NoTls` are strictly refused (never emits tokens
+///   without full-session verified TLS).
+pub fn encode_entra_login7(
+    session: FabricSession,
+    access_token: str,
+    options: Login7Options,
+) -> Vec<u8> fails { Login7Error } {
+    let tds_version: u32 = match session.protection {
+        .TlsBeforeTds => LOGIN7_TDS_VERSION_8_0,
+        .FullSessionTls => LOGIN7_TDS_VERSION_7_4,
+        .LoginOnlyTls | .NoTls => fail Login7Error { kind: .NotStrictTls, at: 0 },
+    }
+    encode_fedauth_login7_inner(session, access_token, options, tds_version)?
+}
+
 /// Redact an access token for diagnostics. Always returns a fixed marker;
 /// never echoes any part of the token.
 pub fn redact_access_token(_access_token: str) -> str {
@@ -503,5 +517,6 @@ pub fn fabric_login7_redacted_summary(
     let token_bytes = std.utf16.utf8_to_utf16(access_token).len() * 2u64
     let echo = if session.fed_auth_echo { "true" } else { "false" }
     let nonce = if session.server_nonce.is_some() { "present" } else { "none" }
-    "FabricLogin7 { protection: ${login7_protection_name(session.protection)}, tds_version: 0x08000000, server: ${options.server_name}, database: ${options.database}, token: ${redact_access_token(access_token)}, token_utf16_bytes: ${token_bytes}, fed_auth_echo: ${echo}, server_nonce: ${nonce} }"
+    let version = if session.protection is .FullSessionTls { "0x74000004" } else { "0x08000000" }
+    "FabricLogin7 { protection: ${login7_protection_name(session.protection)}, tds_version: ${version}, server: ${options.server_name}, database: ${options.database}, token: ${redact_access_token(access_token)}, token_utf16_bytes: ${token_bytes}, fed_auth_echo: ${echo}, server_nonce: ${nonce} }"
 }

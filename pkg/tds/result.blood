@@ -18,6 +18,7 @@ pub const RESULT_TOKEN_DONEINPROC: u8 = 0xFF
 pub const RESULT_TOKEN_ERROR: u8 = 0xAA
 pub const RESULT_TOKEN_INFO: u8 = 0xAB
 pub const RESULT_TOKEN_ENVCHANGE: u8 = 0xE3
+pub const RESULT_TOKEN_SESSIONSTATE: u8 = 0xE4
 
 /// Typed column family for the supported TDS result subset.
 @derive(Copy, Eq, Show)
@@ -463,6 +464,14 @@ pub fn result_decode_with_version(
                     batch.transaction_descriptor = 0u64
                 }
                 batch.env_changes.push(change)
+            }
+            RESULT_TOKEN_SESSIONSTATE => {
+                let next = try {
+                    skip_session_state_token(src, mut at, src.len())?
+                } catch {
+                    e => fail result_from_token(e),
+                }
+                at = next
             }
             RESULT_TOKEN_DONE | RESULT_TOKEN_DONEPROC | RESULT_TOKEN_DONEINPROC => {
                 if has_metadata {

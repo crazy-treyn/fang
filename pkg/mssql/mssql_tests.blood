@@ -70,7 +70,7 @@ priv fn wait_mock(move server: MockTdsServer) -> i64 needs { std.sys.Process } {
 priv fn check_error(config: Config) -> fang.core.Error {
     try {
         config.check()?
-        fang.core.Error.new(.InvalidConfig, "unexpected config success")
+        fang.core.Error.new(.Query, "unexpected config success")
     } catch {
         e => e,
     }
@@ -139,14 +139,22 @@ test "Config.check rejects invalid bounds, hosts, ports and unsafe Entra combina
     })
     assert bad_user.kind == .InvalidConfig
 
-    let entra_needs_strict = check_error(Config {
+    let entra_mandatory = Config {
         host: "localhost",
         database: "db",
         auth: Auth.EntraToken { token: "token-value-123" },
         encryption: .MandatoryTds74,
+    }
+    entra_mandatory.check()?
+
+    let entra_refuses_optional = check_error(Config {
+        host: "localhost",
+        database: "db",
+        auth: Auth.EntraToken { token: "token-value-123" },
+        encryption: .OptionalTds74,
     })
-    assert entra_needs_strict.kind == .InvalidConfig
-    assert !entra_needs_strict.message.contains("token-value-123")
+    assert entra_refuses_optional.kind == .InvalidConfig
+    assert !entra_refuses_optional.message.contains("token-value-123")
 
     let empty_token = check_error(Config {
         host: "localhost",
@@ -605,5 +613,200 @@ test "routing refusal and redirect limit fail closed; login errors scrub tokens"
         assert denied.code == 18456i32
         assert !denied.message.contains(secret)
         assert denied.message.contains(fang.core.REDACTED)
+    }
+}
+
+test "TDS 8.0 strict Entra handles SESSIONSTATE, FEDAUTHINFO, pre-LOGINACK routing and ALPN policy" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+
+        // 1) Gateway redirect (ENVCHANGE before LOGINACK, omitting FEATUREEXTACK, with SESSIONSTATE)
+        //    -> target with SESSIONSTATE + FEDAUTHINFO + ALPN tds/8.0 echoed.
+        let (target, target_port) = start_mock(10u8, 0u16, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move target) == 0i64 }
+        let (router, router_port) = start_mock(11u8, target_port, fang.tls.ALPN_TDS)?
+        defer { assert wait_mock(move router) == 0i64 }
+        let session = open(Config {
+            host: "localhost",
+            port: router_port,
+            database: "warehouse",
+            auth: Auth.EntraToken { token: "synthetic-token-alpn-strict" },
+            encryption: .StrictTds8,
+            require_alpn: true,
+            ca_pem: ca_pem.clone(),
+            follow_routing: true,
+        })?
+        {
+            defer close(move session)
+            let batch = query(mut session, "SELECT 42 AS v")?
+            assert batch.sets.len() == 1u64
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+
+        // 2) Proxy redirect with ENVCHANGE(Routing) + SESSIONSTATE + DONE only (no LOGINACK/FEATUREEXTACK).
+        let (target2, target2_port) = start_mock(10u8, 0u16, "")?
+        defer { assert wait_mock(move target2) == 0i64 }
+        let (proxy, proxy_port) = start_mock(17u8, target2_port, "")?
+        defer { assert wait_mock(move proxy) == 0i64 }
+        let session2 = open(Config {
+            host: "localhost",
+            port: proxy_port,
+            database: "warehouse",
+            auth: Auth.EntraToken { token: "synthetic-token-no-alpn-echo" },
+            encryption: .StrictTds8,
+            require_alpn: false,
+            ca_pem: ca_pem.clone(),
+            follow_routing: true,
+        })?
+        {
+            defer close(move session2)
+            let batch = query(mut session2, "SELECT 42 AS v")?
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+
+        // 3) Strict ALPN requirement rejects a server that does not echo tds/8.0.
+        let (no_alpn, no_alpn_port) = start_mock(10u8, 0u16, "")?
+        defer { let _ = wait_mock(move no_alpn) }
+        let alpn_err: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: no_alpn_port,
+                database: "warehouse",
+                auth: Auth.EntraToken { token: "synthetic-token-require-alpn" },
+                encryption: .StrictTds8,
+                require_alpn: true,
+                ca_pem,
+                follow_routing: false,
+            })?
+            close(move s)
+            fang.core.Error.new(.Query, "unexpected ALPN success")
+        } catch {
+            e => e,
+        }
+        assert alpn_err.kind == .Protocol
+        assert !alpn_err.message.contains("synthetic-token-require-alpn")
+    }
+}
+
+test "TDS 7.4 MandatoryTds74 STARTTLS supports EntraToken FEDAUTH, routing, plaintext refusal and scrubbing" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+
+        // 1) Multi-packet Entra token (> 2500 ASCII chars -> > 5000 UTF-16LE bytes -> 2 TDS packets)
+        //    over TDS 7.4 MandatoryTds74 STARTTLS with gateway redirect.
+        let big_token = std.text.repeat("eyJhbGciOiJSUzI1NiJ9", 130u64)
+        let (target, target_port) = start_mock(12u8, 0u16, "")?
+        defer { assert wait_mock(move target) == 0i64 }
+        let (router, router_port) = start_mock(16u8, target_port, "")?
+        defer { assert wait_mock(move router) == 0i64 }
+        let session = open(Config {
+            host: "localhost",
+            port: router_port,
+            database: "warehouse",
+            auth: Auth.EntraToken { token: big_token },
+            encryption: .MandatoryTds74,
+            ca_pem: ca_pem.clone(),
+            follow_routing: true,
+        })?
+        {
+            defer close(move session)
+            let batch = query(mut session, "SELECT 42 AS v")?
+            assert batch.sets.len() == 1u64
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+
+        // 2) Plaintext refusal: server replies ENCRYPT_OFF; client NEVER sends LOGIN7 or token!
+        let (plain_srv, plain_port) = start_mock(13u8, 0u16, "")?
+        defer { assert wait_mock(move plain_srv) == 0i64 }
+        let secret = "NeverSendOverPlaintextToken999"
+        let plain_err: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: plain_port,
+                database: "warehouse",
+                auth: Auth.EntraToken { token: secret.clone() },
+                encryption: .MandatoryTds74,
+                ca_pem: ca_pem.clone(),
+                follow_routing: false,
+            })?
+            close(move s)
+            fang.core.Error.new(.Query, "unexpected plaintext success")
+        } catch {
+            e => e,
+        }
+        assert plain_err.kind == .Tls
+        assert !plain_err.message.contains(secret)
+
+        // 3) Auth failure over TDS 7.4 MandatoryTds74 scrubs echoed token.
+        let (deny_srv, deny_port) = start_mock(14u8, 0u16, "")?
+        defer { assert wait_mock(move deny_srv) == 0i64 }
+        let denied: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: deny_port,
+                database: "warehouse",
+                auth: Auth.EntraToken { token: secret.clone() },
+                encryption: .MandatoryTds74,
+                ca_pem,
+                follow_routing: false,
+            })?
+            close(move s)
+            fang.core.Error.new(.Query, "unexpected auth success")
+        } catch {
+            e => e,
+        }
+        assert denied.kind == .Auth
+        assert denied.code == 18456i32
+        assert !denied.message.contains(secret)
+        assert denied.message.contains(fang.core.REDACTED)
+    }
+}
+
+test "open_strict_or_mandatory falls back on pre-auth TDS 8.0 drop but never on SAN mismatch" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        std.sys.DnsTable.set("wrong.test", ["127.0.0.1"])
+        let ca_pem = mock_text("ca.pem")?
+
+        // Mode 15 drops StrictTds8 ClientHello, then completes MandatoryTds74 STARTTLS + Entra.
+        let (srv, port) = start_mock(15u8, 0u16, "")?
+        defer { assert wait_mock(move srv) == 0i64 }
+        let session = open_strict_or_mandatory(Config {
+            host: "localhost",
+            port,
+            database: "warehouse",
+            auth: Auth.EntraToken { token: "synthetic-auto-fallback-token" },
+            encryption: .StrictTds8,
+            ca_pem: ca_pem.clone(),
+            follow_routing: false,
+        })?
+        {
+            defer close(move session)
+            let batch = query(mut session, "SELECT 42 AS v")?
+            assert batch.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+
+        // SAN mismatch fails closed on connection #1 without falling back.
+        let (san_srv, san_port) = start_mock(2u8, 0u16, fang.tls.ALPN_TDS)?
+        defer { let _ = wait_mock(move san_srv) }
+        let san_err: fang.core.Error = try {
+            let s = open_strict_or_mandatory(Config {
+                host: "wrong.test",
+                port: san_port,
+                database: "warehouse",
+                auth: Auth.EntraToken { token: "synthetic-san-secret" },
+                encryption: .StrictTds8,
+                ca_pem,
+                follow_routing: false,
+            })?
+            close(move s)
+            fang.core.Error.new(.Query, "unexpected SAN success")
+        } catch {
+            e => e,
+        }
+        assert san_err.kind == .Tls
+        assert !san_err.message.contains("synthetic-san-secret")
     }
 }

@@ -4,7 +4,7 @@
 /// No sockets, TLS, environment variables, credentials storage or FFI.
 Package {
     name: "fang.tds"
-    version: "0.1.0"
+    version: "0.1.5"
     caps: []
     test_caps: [.Fs]
     deps: [Dep { name: "fang.core" }]

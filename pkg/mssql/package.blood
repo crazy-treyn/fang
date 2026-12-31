@@ -1,11 +1,12 @@
 /// SQL Server TDS 7.4 and 8.0 driver with verified TLS and routing support.
 ///
-/// Fail-closed verified TLS is the default (`MandatoryTds74`); explicit
-/// `StrictTds8` establishes TLS before TDS with ALPN `tds/8.0`. Credentials
+/// Fail-closed verified TLS is the default (`MandatoryTds74`); `StrictTds8`
+/// establishes TLS before TDS offering ALPN `tds/8.0`. Both `StrictTds8` and
+/// `MandatoryTds74` support SQL and Entra FEDAUTH authentication. Credentials
 /// and access tokens never appear in diagnostics.
 Package {
     name: "fang.mssql"
-    version: "0.1.0"
+    version: "0.1.5"
     caps: [.Clock, .Net]
     test_caps: [.Fs, .Process]
     deps: [

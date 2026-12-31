@@ -306,6 +306,14 @@ priv fn normalize_payload_inner(src: [u8]) -> Vec<u8> fails { fang.core.Error } 
                 norm_copy(mut out, src, at, at + 2u64 + length)?
                 at += 2u64 + length
             }
+            0xE4u8 => {
+                norm_need(src, at, 4u64)?
+                let length = std.bytes.load_u32_le(src, at).to_u64()
+                norm_need(src, at, 4u64 + length)?
+                out.push_byte(token)
+                norm_copy(mut out, src, at, at + 4u64 + length)?
+                at += 4u64 + length
+            }
             0xFDu8 | 0xFEu8 | 0xFFu8 => {
                 norm_need(src, at, 12u64)?
                 out.push_byte(token)

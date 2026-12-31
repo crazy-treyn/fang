@@ -326,3 +326,221 @@ test "Entra strict login reply validates FEDAUTH nonce echo, routing and version
     )
     assert le.kind == LoginReplyErrorKind.InputTooLarge { bytes: too_big.len(), limit: 4u64 }
 }
+
+priv fn lr_session_state(seq_no: u32, status: u8, state_data: [u8]) -> Vec<u8> {
+    let body_len = 5u64 + state_data.len()
+    let out = std.bytes.Bytes.with_capacity(5u64 + body_len)
+    out.push_byte(TOKEN_SESSIONSTATE)
+    out.push_u32_le(body_len.to_u32())
+    out.push_u32_le(seq_no)
+    out.push_byte(status)
+    out.push_bytes(state_data)
+    out.into_vec()
+}
+
+priv fn lr_fedauthinfo(entries: Vec<(u8, Vec<u8>)>) -> Vec<u8> {
+    let count = entries.len()
+    let dir_len = 4u64 + count * 9u64
+    let data_total: u64 = 0u64
+    for i in 0..count {
+        data_total += entries[i].1.len()
+    }
+    let body_len = dir_len + data_total
+    let out = std.bytes.Bytes.with_capacity(5u64 + body_len)
+    out.push_byte(TOKEN_FEDAUTHINFO)
+    out.push_u32_le(body_len.to_u32())
+    out.push_u32_le(count.to_u32())
+    let off = dir_len
+    for i in 0..count {
+        let len = entries[i].1.len()
+        out.push_byte(entries[i].0)
+        out.push_u32_le(len.to_u32())
+        out.push_u32_le(off.to_u32())
+        off += len
+    }
+    for i in 0..count {
+        out.push_bytes(entries[i].1.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn lr_env_enhanced_routing(server: str, port: u16, database: str) -> Vec<u8> {
+    let s_units: Vec<u16> = std.utf16.utf8_to_utf16(server)
+    let d_units: Vec<u16> = std.utf16.utf8_to_utf16(database)
+    let route_len = 7u64 + s_units.len() * 2u64 + d_units.len() * 2u64
+    let body = std.bytes.Bytes.with_capacity(route_len + 8u64)
+    body.push_byte(ENV_ENHANCED_ROUTING)
+    body.push_u16_le(route_len.to_u16())
+    body.push_byte(0u8) // protocol TCP
+    body.push_u16_le(port)
+    body.push_u16_le(s_units.len().to_u16())
+    for unit in s_units {
+        body.push_u16_le(unit)
+    }
+    body.push_u16_le(d_units.len().to_u16())
+    for unit in d_units {
+        body.push_u16_le(unit)
+    }
+    body.push_u16_le(0u16) // old value
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3u64)
+    out.push_byte(TOKEN_ENVCHANGE)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn lr_empty_feature_ack() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_byte(LOGIN_REPLY_TOKEN_FEATUREEXTACK)
+    out.push_byte(LOGIN_REPLY_FEATURE_TERMINATOR)
+    out.into_vec()
+}
+
+test "login reply safely skips valid SESSIONSTATE and FEDAUTHINFO and rejects malformed ones" {
+    let ack = lr_loginack(0x0800_0000u32, "Microsoft SQL Server", 16u8, 0u8, 1000u16)
+    let feat = lr_feature_ack([])
+    let done = lr_done(0x0000u16, 0u16, 0u64)
+    let ss_min = lr_session_state(1u32, 0x01u8, [])
+    let ss_data = lr_session_state(2u32, 0x01u8, [0x01u8, 0x04u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    let fai_empty = lr_fedauthinfo([])
+    let fai_opts = lr_fedauthinfo([
+        (0x01u8, std.bytes.of_str("https://login.microsoftonline.com/common")),
+        (0x02u8, std.bytes.of_str("https://database.windows.net/")),
+    ])
+    let expect = LoginReplyExpectations { client_nonce: .None, require_fedauth: true }
+
+    let stream = lr_concat([
+        fai_empty.clone(),
+        fai_opts.clone(),
+        ss_min.clone(),
+        ack.clone(),
+        feat.clone(),
+        ss_data.clone(),
+        done.clone(),
+    ])
+    let reply = login_reply_decode(stream.view_of(), fang.core.Limits {}, expect)?
+    assert reply.outcome is .Authenticated
+    assert reply.login_ack.is_some()
+    assert reply.fed_auth_ack.is_some()
+
+    // FEDAUTHINFO or SESSIONSTATE alone without LOGINACK or routing still fails closed.
+    let challenge_only = lr_concat([fai_opts.clone(), ss_min.clone(), done.clone()])
+    let missing_ack = lr_expect_error(challenge_only.view_of(), fang.core.Limits {}, expect)
+    assert missing_ack.kind == LoginReplyErrorKind.MissingLoginAck
+
+    // Truncated SESSIONSTATE length header (< 4 bytes).
+    let trunc_hdr = [TOKEN_SESSIONSTATE, 0x05u8, 0x00u8]
+    let e_hdr = lr_expect_error(trunc_hdr, fang.core.Limits {}, LoginReplyExpectations {})
+    assert e_hdr.kind is .MalformedToken { cause: .Truncated { .. } }
+
+    // SESSIONSTATE declared length exceeding remaining stream bytes.
+    let trunc_body = [TOKEN_SESSIONSTATE, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8]
+    let e_body = lr_expect_error(trunc_body, fang.core.Limits {}, LoginReplyExpectations {})
+    assert e_body.kind is .MalformedToken { cause: .Truncated { .. } }
+
+    // Malformed SESSIONSTATE with length < 5 (too short for SeqNo + Status).
+    let short_ss = [TOKEN_SESSIONSTATE, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let e_short = lr_expect_error(short_ss, fang.core.Limits {}, LoginReplyExpectations {})
+    assert e_short.kind == LoginReplyErrorKind.MalformedToken {
+        cause: .InvalidMessageLength { token: TOKEN_SESSIONSTATE, length: 4u64 },
+    }
+    let zero_ss = [TOKEN_SESSIONSTATE, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let e_zero = lr_expect_error(zero_ss, fang.core.Limits {}, LoginReplyExpectations {})
+    assert e_zero.kind == LoginReplyErrorKind.MalformedToken {
+        cause: .InvalidMessageLength { token: TOKEN_SESSIONSTATE, length: 0u64 },
+    }
+
+    // Truncated and malformed FEDAUTHINFO tokens fail closed.
+    let fai_trunc = [TOKEN_FEDAUTHINFO, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let e_fai_trunc = lr_expect_error(fai_trunc, fang.core.Limits {}, LoginReplyExpectations {})
+    assert e_fai_trunc.kind is .MalformedToken { cause: .Truncated { .. } }
+
+    let fai_short = [TOKEN_FEDAUTHINFO, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let e_fai_short = lr_expect_error(fai_short, fang.core.Limits {}, LoginReplyExpectations {})
+    assert e_fai_short.kind == LoginReplyErrorKind.MalformedToken {
+        cause: .InvalidMessageLength { token: TOKEN_FEDAUTHINFO, length: 2u64 },
+    }
+
+    // FEDAUTHINFO with option offset pointing outside TokenLength fails closed.
+    let bad_fai = std.bytes.Bytes.new()
+    bad_fai.push_byte(TOKEN_FEDAUTHINFO)
+    bad_fai.push_u32_le(13u32) // 4-byte count + 1 * 9-byte option, 0 bytes data
+    bad_fai.push_u32_le(1u32) // count = 1
+    bad_fai.push_byte(0x01u8)
+    bad_fai.push_u32_le(4u32) // data_len = 4
+    bad_fai.push_u32_le(13u32) // data_off = 13 -> out of bounds!
+    let bad_fai_vec = bad_fai.into_vec()
+    let e_fai_oob = lr_expect_error(bad_fai_vec.view_of(), fang.core.Limits {}, LoginReplyExpectations {})
+    assert e_fai_oob.kind == LoginReplyErrorKind.MalformedToken {
+        cause: .InvalidMessageLength { token: TOKEN_FEDAUTHINFO, length: 13u64 },
+    }
+}
+
+test "gateway routing before LOGINACK and without FEATUREEXTACK succeeds while non-routing still requires FEATUREEXTACK" {
+    let ack = lr_loginack(0x0800_0000u32, "Microsoft SQL Server", 16u8, 0u8, 1000u16)
+    let ss = lr_session_state(1u32, 0x01u8, [0x01u8, 0x02u8, 0xAAu8, 0xBBu8])
+    let done = lr_done(0x0000u16, 0u16, 0u64)
+    let route20 = lr_env_routing("gw-node.pbidedicated.windows.net", 11001u16)
+    let route21 = lr_env_enhanced_routing("gw-node2.pbidedicated.windows.net", 11002u16, "wh_prod")
+    let expect = LoginReplyExpectations { client_nonce: .None, require_fedauth: true }
+
+    // 1) ENVCHANGE(Routing) BEFORE LOGINACK, omitting FEATUREEXTACK.
+    let pre_ack = lr_concat([route20.clone(), ack.clone(), ss.clone(), done.clone()])
+    let r1 = login_reply_decode(pre_ack.view_of(), fang.core.Limits {}, expect)?
+    let target1 = match r1.outcome {
+        .Routing(r) => r,
+        _ => fail LoginReplyError { kind: .MissingDone, at: 0 },
+    }
+    assert target1.server == "gw-node.pbidedicated.windows.net"
+    assert target1.port == 11001u16
+    assert !target1.enhanced
+    assert r1.login_ack.is_some()
+    assert r1.fed_auth_ack is .None
+
+    // 2) ENVCHANGE(EnhancedRouting, type 21) BEFORE LOGINACK, omitting FEATUREEXTACK.
+    let pre_ack_enh = lr_concat([route21.clone(), ack.clone(), done.clone()])
+    let r2 = login_reply_decode(pre_ack_enh.view_of(), fang.core.Limits {}, expect)?
+    let target2 = match r2.outcome {
+        .Routing(r) => r,
+        _ => fail LoginReplyError { kind: .MissingDone, at: 0 },
+    }
+    assert target2.server == "gw-node2.pbidedicated.windows.net"
+    assert target2.port == 11002u16
+    assert target2.database == .Some("wh_prod")
+    assert target2.enhanced
+
+    // 3) Gateway proxy redirect with ENVCHANGE(Routing) + SESSIONSTATE + DONE (no LOGINACK/FEATUREEXTACK).
+    let proxy_only = lr_concat([route20.clone(), ss.clone(), done.clone()])
+    let r3 = login_reply_decode(proxy_only.view_of(), fang.core.Limits {}, expect)?
+    assert r3.outcome is .Routing(_)
+    assert r3.login_ack is .None
+
+    // 4) LOGINACK + empty FEATUREEXTACK (0xAE 0xFF) + ENVCHANGE(Routing) + DONE.
+    let empty_feat_route = lr_concat([ack.clone(), lr_empty_feature_ack(), route20.clone(), done.clone()])
+    let r4 = login_reply_decode(empty_feat_route.view_of(), fang.core.Limits {}, expect)?
+    assert r4.outcome is .Routing(_)
+
+    // 5) Non-routing LOGINACK + empty FEATUREEXTACK still fails closed when require_fedauth is true!
+    let empty_feat_final = lr_concat([ack.clone(), lr_empty_feature_ack(), done.clone()])
+    let e_empty = lr_expect_error(empty_feat_final.view_of(), fang.core.Limits {}, expect)
+    assert e_empty.kind == LoginReplyErrorKind.MissingFedAuthAck
+
+    // 6) Non-routing LOGINACK + SESSIONSTATE without FEATUREEXTACK still fails closed!
+    let no_feat_final = lr_concat([ack.clone(), ss.clone(), done.clone()])
+    let e_missing = lr_expect_error(no_feat_final.view_of(), fang.core.Limits {}, expect)
+    assert e_missing.kind == LoginReplyErrorKind.MissingFeatureExtAck
+
+    // 7) Duplicate routing (before and after LOGINACK) still fails closed!
+    let dup_route = lr_concat([route20.clone(), ack.clone(), route20.clone(), done.clone()])
+    let e_dup = lr_expect_error(dup_route.view_of(), fang.core.Limits {}, expect)
+    assert e_dup.kind == LoginReplyErrorKind.MultipleRouting
+
+    // 8) Auth ERROR alongside routing still returns Failed (error wins over routing).
+    let err_tok = lr_message(TOKEN_ERROR, 18456u32, 1u8, 14u8, "Login failed.", "GW", "", 1u32)
+    let fail_done = lr_done(0x0002u16, 0u16, 0u64)
+    let err_and_route = lr_concat([route20, err_tok, fail_done])
+    let r_fail = login_reply_decode(err_and_route.view_of(), fang.core.Limits {}, expect)?
+    assert r_fail.outcome is .Failed
+    assert r_fail.errors.len() == 1u64
+    assert r_fail.errors[0].number == 18456u32
+}

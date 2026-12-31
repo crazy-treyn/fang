@@ -513,3 +513,73 @@ test "Fabric LOGIN7 encoder enforces 128K-1 length boundary and redacts tokens" 
     let rendered = std.text.show(err)
     assert !rendered.contains("SECRET")
 }
+
+test "encode_entra_login7 supports TDS 7.4 Mandatory full-session TLS and refuses plaintext or login-only TLS" {
+    let options = login7_fixture_options()
+    let token = "synthetic-entra-token"
+    let token_bytes = login7_test_utf16(token)
+
+    // Strict TlsBeforeTds matches encode_fabric_login7 byte-for-byte with 0x08000000.
+    let strict_session = FabricSession {
+        protection: .TlsBeforeTds,
+        encryption: .Some(.NotSupported),
+        fed_auth_echo: true,
+        server_nonce: .None,
+    }
+    let strict_a = encode_fabric_login7(strict_session, token, options)?
+    let strict_b = encode_entra_login7(strict_session, token, options)?
+    assert strict_a == strict_b
+    assert login7_u32_at(strict_b.view_of(), LOGIN7_OFF_TDS_VERSION) == 0x0800_0000u64
+
+    // Mandatory FullSessionTls emits 0x74000004 with FEDAUTH SecurityToken and echo flag.
+    let mandatory_echo = FabricSession {
+        protection: .FullSessionTls,
+        encryption: .Some(.On),
+        fed_auth_echo: true,
+        server_nonce: .None,
+    }
+    let tds74 = encode_entra_login7(mandatory_echo, token, options)?
+    assert tds74.len() == 225u64
+    assert login7_u32_at(tds74.view_of(), LOGIN7_OFF_LENGTH) == 225u64
+    assert login7_u32_at(tds74.view_of(), LOGIN7_OFF_TDS_VERSION) == 0x7400_0004u64
+    assert login7_u16_at(tds74.view_of(), LOGIN7_OFF_USERNAME + 2u64) == 0u64
+    assert login7_u16_at(tds74.view_of(), LOGIN7_OFF_PASSWORD + 2u64) == 0u64
+    assert tds74[LOGIN7_OFF_OPTION_FLAGS3] == 0x10u8
+    assert tds74[172] == LOGIN7_FEATURE_FEDAUTH
+    assert tds74[177] == 0x03u8 // SecurityToken (0x01 << 1) | echo (0x01)
+    assert login7_u32_at(tds74.view_of(), 178) == token_bytes.len()
+    assert login7_bytes_equal(tds74.view_of(), 182, token_bytes.view_of())
+    assert tds74[224] == LOGIN7_FEATURE_TERMINATOR
+
+    let mandatory_no_echo = FabricSession {
+        protection: .FullSessionTls,
+        encryption: .Some(.Required),
+        fed_auth_echo: false,
+        server_nonce: .None,
+    }
+    let tds74_no_echo = encode_entra_login7(mandatory_no_echo, token, options)?
+    assert login7_u32_at(tds74_no_echo.view_of(), LOGIN7_OFF_TDS_VERSION) == 0x7400_0004u64
+    assert tds74_no_echo[177] == 0x02u8 // SecurityToken (0x01 << 1), echo clear
+
+    let summary74 = fabric_login7_redacted_summary(mandatory_echo, token, options)
+    assert summary74.contains("0x74000004")
+    assert summary74.contains("<redacted>")
+    assert !summary74.contains(token)
+
+    // LoginOnlyTls and NoTls are strictly refused (never emit tokens without full-session TLS).
+    for bad_prot in [ChannelProtection.NoTls, ChannelProtection.LoginOnlyTls] {
+        let bad_session = FabricSession {
+            protection: bad_prot,
+            encryption: .None,
+            fed_auth_echo: false,
+            server_nonce: .None,
+        }
+        let err: Login7Error = try {
+            let _ = encode_entra_login7(bad_session, token, options)?
+            Login7Error { kind: .EmptyAccessToken, at: 0 }
+        } catch {
+            e => e,
+        }
+        assert err == Login7Error { kind: .NotStrictTls, at: 0 }
+    }
+}

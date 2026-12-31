@@ -4,6 +4,6 @@
 /// column/value descriptors. It has no host capabilities and no FFI.
 Package {
     name: "fang.core"
-    version: "0.1.0"
+    version: "0.1.5"
     caps: []
 }

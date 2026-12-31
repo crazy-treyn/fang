@@ -21,15 +21,16 @@ priv fn fabric_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
     std.text.from_utf8(bytes)?
 }
 
-priv fn start_fabric_mock(
+priv fn start_fabric_mock_alpn(
     mode: u8,
     redirect_port: u16,
+    alpn: str,
 ) -> (MockFabricServer, u16) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let cmd = std.sys.command("python3")
     std.sys.arg(mut cmd, fabric_mock_script())
     std.sys.arg(mut cmd, "${mode}")
     std.sys.arg(mut cmd, "${redirect_port}")
-    std.sys.arg(mut cmd, fang.tls.ALPN_TDS)
+    std.sys.arg(mut cmd, alpn)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let out = std.bytes.Bytes.with_capacity(64u64)
     let n = std.sys.IoChild.read_stdout_within(mut child, mut out, 5_000_000_000u64) catch {
@@ -54,6 +55,13 @@ priv fn start_fabric_mock(
     (MockFabricServer { child }, port.to_u16())
 }
 
+priv fn start_fabric_mock(
+    mode: u8,
+    redirect_port: u16,
+) -> (MockFabricServer, u16) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    start_fabric_mock_alpn(mode, redirect_port, fang.tls.ALPN_TDS)?
+}
+
 priv fn wait_fabric_mock(move server: MockFabricServer) -> i64 needs { std.sys.Process } {
     let MockFabricServer { child } = move server
     let exit = std.sys.IoChild.close_exit(move child) catch {
@@ -69,7 +77,7 @@ priv fn wait_fabric_mock(move server: MockFabricServer) -> i64 needs { std.sys.P
 priv fn config_problem(config: Config) -> fang.core.Error {
     try {
         config.check()?
-        fang.core.Error.new(.InvalidConfig, "unexpected config success")
+        fang.core.Error.new(.Query, "unexpected config success")
     } catch {
         e => e,
     }
@@ -78,7 +86,7 @@ priv fn config_problem(config: Config) -> fang.core.Error {
 priv fn clone_problem(spec: CloneTableSpec) -> fang.core.Error {
     try {
         let _ = clone_table_sql(spec)?
-        fang.core.Error.new(.InvalidConfig, "unexpected clone success")
+        fang.core.Error.new(.Query, "unexpected clone success")
     } catch {
         e => e,
     }
@@ -91,6 +99,19 @@ test "Fabric config fails closed for tokens, warehouses and strict-only structur
         access_token: "eyJhbGciOiJSUzI1NiJ9.synthetic-token",
     }
     good.check()?
+    assert good.encryption == .Auto
+    assert !good.require_alpn
+
+    for enc in [EncryptionMode.StrictTds8, EncryptionMode.MandatoryTds74, EncryptionMode.Auto] {
+        let c = Config {
+            host: "example.datawarehouse.fabric.microsoft.com",
+            warehouse: "Warehouse One",
+            access_token: "eyJhbGciOiJSUzI1NiJ9.synthetic-token",
+            encryption: enc,
+            require_alpn: enc == .StrictTds8,
+        }
+        c.check()?
+    }
 
     let empty_token = config_problem(Config {
         host: "example.datawarehouse.fabric.microsoft.com",
@@ -317,5 +338,178 @@ test "Fabric open refuses routing when disabled and scrubs tokens from server lo
         assert denied.code == 18456i32
         assert !denied.message.contains(secret)
         assert denied.message.contains(fang.core.REDACTED)
+    }
+}
+
+test "Fabric live-wire hardening: no-ALPN-echo TDS 8.0, SESSIONSTATE, pre-LOGINACK routing, MandatoryTds74 and Auto fallback" {
+    provide { fang.tls.FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        std.sys.DnsTable.set("wrong.test", ["127.0.0.1"])
+        let ca_pem = fabric_text("ca.pem")?
+
+        // 1) StrictTds8 without server ALPN echo + pre-LOGINACK routing (no FEATUREEXTACK) + SESSIONSTATE.
+        let (target, target_port) = start_fabric_mock_alpn(10u8, 0u16, "")?
+        defer { assert wait_fabric_mock(move target) == 0i64 }
+        let (router, router_port) = start_fabric_mock_alpn(11u8, target_port, "")?
+        defer { assert wait_fabric_mock(move router) == 0i64 }
+        let s1 = open(Config {
+            host: "localhost",
+            port: router_port,
+            warehouse: "mock_warehouse",
+            access_token: "synthetic-fabric-no-alpn-token",
+            encryption: .StrictTds8,
+            require_alpn: false,
+            ca_pem: ca_pem.clone(),
+            follow_routing: true,
+        })?
+        {
+            defer fang.mssql.close(move s1)
+            let rows = fang.mssql.query(mut s1, "SELECT 42 AS v")?
+            assert rows.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+
+        // 2) StrictTds8 with require_alpn=true refuses server that omits ALPN echo.
+        let (no_alpn, no_alpn_port) = start_fabric_mock_alpn(10u8, 0u16, "")?
+        defer { let _ = wait_fabric_mock(move no_alpn) }
+        let alpn_err: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: no_alpn_port,
+                warehouse: "mock_warehouse",
+                access_token: "synthetic-fabric-strict-alpn-secret",
+                encryption: .StrictTds8,
+                require_alpn: true,
+                ca_pem: ca_pem.clone(),
+                follow_routing: false,
+            })?
+            fang.mssql.close(move s)
+            fang.core.Error.new(.Query, "unexpected ALPN success")
+        } catch {
+            e => e,
+        }
+        assert alpn_err.kind == .Protocol
+        assert !alpn_err.message.contains("synthetic-fabric-strict-alpn-secret")
+
+        // 3) Explicit MandatoryTds74 STARTTLS + Entra FEDAUTH + query.
+        let (mand, mand_port) = start_fabric_mock_alpn(12u8, 0u16, "")?
+        defer { assert wait_fabric_mock(move mand) == 0i64 }
+        let s2 = open(Config {
+            host: "localhost",
+            port: mand_port,
+            warehouse: "mock_warehouse",
+            access_token: "synthetic-fabric-mandatory-token",
+            encryption: .MandatoryTds74,
+            ca_pem: ca_pem.clone(),
+            follow_routing: false,
+        })?
+        {
+            defer fang.mssql.close(move s2)
+            let rows = fang.mssql.query(mut s2, "SELECT 42 AS v")?
+            assert rows.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+
+        // 4) MandatoryTds74 refuses ENCRYPT_OFF and never sends plaintext LOGIN7/token.
+        let (plain, plain_port) = start_fabric_mock_alpn(13u8, 0u16, "")?
+        defer { assert wait_fabric_mock(move plain) == 0i64 }
+        let secret = "SyntheticFabricPlaintextGuard777"
+        let plain_err: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: plain_port,
+                warehouse: "mock_warehouse",
+                access_token: secret.clone(),
+                encryption: .MandatoryTds74,
+                ca_pem: ca_pem.clone(),
+                follow_routing: false,
+            })?
+            fang.mssql.close(move s)
+            fang.core.Error.new(.Query, "unexpected plaintext success")
+        } catch {
+            e => e,
+        }
+        assert plain_err.kind == .Tls
+        assert !plain_err.message.contains(secret)
+
+        // 5) MandatoryTds74 auth failure scrubs echoed token.
+        let (deny74, deny74_port) = start_fabric_mock_alpn(14u8, 0u16, "")?
+        defer { assert wait_fabric_mock(move deny74) == 0i64 }
+        let deny74_err: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: deny74_port,
+                warehouse: "mock_warehouse",
+                access_token: secret.clone(),
+                encryption: .MandatoryTds74,
+                ca_pem: ca_pem.clone(),
+                follow_routing: false,
+            })?
+            fang.mssql.close(move s)
+            fang.core.Error.new(.Query, "unexpected auth success")
+        } catch {
+            e => e,
+        }
+        assert deny74_err.kind == .Auth
+        assert deny74_err.code == 18456i32
+        assert !deny74_err.message.contains(secret)
+        assert deny74_err.message.contains(fang.core.REDACTED)
+
+        // 6) Default Auto mode falls back cleanly when gateway drops StrictTds8 ClientHello.
+        let (auto_srv, auto_port) = start_fabric_mock_alpn(15u8, 0u16, "")?
+        defer { assert wait_fabric_mock(move auto_srv) == 0i64 }
+        let s3 = open(Config {
+            host: "localhost",
+            port: auto_port,
+            warehouse: "mock_warehouse",
+            access_token: "synthetic-fabric-auto-token",
+            ca_pem: ca_pem.clone(),
+            follow_routing: false,
+        })?
+        {
+            defer fang.mssql.close(move s3)
+            let rows = fang.mssql.query(mut s3, "SELECT 42 AS v")?
+            assert rows.sets[0].rows[0].values[0] == fang.core.Value.I64(42i64)
+        }
+
+        // 7) Explicit StrictTds8 does NOT fall back when gateway drops ClientHello.
+        let (drop_srv, drop_port) = start_fabric_mock_alpn(18u8, 0u16, "")?
+        defer { assert wait_fabric_mock(move drop_srv) == 0i64 }
+        let drop_err: fang.core.Error = try {
+            let s = open(Config {
+                host: "localhost",
+                port: drop_port,
+                warehouse: "mock_warehouse",
+                access_token: secret.clone(),
+                encryption: .StrictTds8,
+                ca_pem: ca_pem.clone(),
+                follow_routing: false,
+            })?
+            fang.mssql.close(move s)
+            fang.core.Error.new(.Query, "unexpected strict drop success")
+        } catch {
+            e => e,
+        }
+        assert drop_err.kind == .Connect
+        assert !drop_err.message.contains(secret)
+
+        // 8) Auto mode NEVER falls back on SAN/cert mismatch.
+        let (san_srv, san_port) = start_fabric_mock(2u8, 0u16)?
+        defer { let _ = wait_fabric_mock(move san_srv) }
+        let san_err: fang.core.Error = try {
+            let s = open(Config {
+                host: "wrong.test",
+                port: san_port,
+                warehouse: "mock_warehouse",
+                access_token: secret.clone(),
+                encryption: .Auto,
+                ca_pem,
+                follow_routing: false,
+            })?
+            fang.mssql.close(move s)
+            fang.core.Error.new(.Query, "unexpected SAN success")
+        } catch {
+            e => e,
+        }
+        assert san_err.kind == .Tls
+        assert !san_err.message.contains(secret)
     }
 }

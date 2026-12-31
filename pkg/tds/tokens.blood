@@ -8,6 +8,8 @@ pub const TOKEN_INFO: u8 = 0xAB
 pub const TOKEN_LOGINACK: u8 = 0xAD
 pub const TOKEN_FEATUREEXTACK: u8 = 0xAE
 pub const TOKEN_ENVCHANGE: u8 = 0xE3
+pub const TOKEN_SESSIONSTATE: u8 = 0xE4
+pub const TOKEN_FEDAUTHINFO: u8 = 0xEE
 pub const TOKEN_DONE: u8 = 0xFD
 pub const TOKEN_DONEPROC: u8 = 0xFE
 pub const TOKEN_DONEINPROC: u8 = 0xFF
@@ -506,6 +508,69 @@ pub fn decode_envchange_token(
         },
         change_end,
     )
+}
+
+/// Validate and skip one SESSIONSTATE (0xE4) token (MS-TDS 2.2.7.21). `at`
+/// points just after the 0xE4 token byte; returns the stream offset after its
+/// ULONG length-prefixed payload (minimum 5 bytes: SeqNo + Status).
+pub fn skip_session_state_token(
+    src: [u8],
+    mut at: u64,
+    end: u64,
+) -> u64 fails { TokenError } {
+    let token_at = at
+    let length = take_u32_le(src, mut at, end)?.to_u64()
+    if length < 5u64 {
+        fail TokenError {
+            kind: .InvalidMessageLength { token: TOKEN_SESSIONSTATE, length },
+            at: token_at,
+        }
+    }
+    need_range(src, at, length, end)?
+    at + length
+}
+
+/// Validate and skip one FEDAUTHINFO (0xEE) token (MS-TDS 2.2.7.12). `at`
+/// points just after the 0xEE token byte; validates the DWORD length,
+/// CountOfInfoIDs, and every option offset/length strictly within packet bounds.
+pub fn skip_fedauthinfo_token(
+    src: [u8],
+    mut at: u64,
+    end: u64,
+) -> u64 fails { TokenError } {
+    let token_at = at
+    let length = take_u32_le(src, mut at, end)?.to_u64()
+    if length < 4u64 {
+        fail TokenError {
+            kind: .InvalidMessageLength { token: TOKEN_FEDAUTHINFO, length },
+            at: token_at,
+        }
+    }
+    need_range(src, at, length, end)?
+    let body_end = at + length
+    let count = take_u32_le(src, mut at, body_end)?.to_u64()
+    let max_opts = (length - 4u64) / 9u64
+    if count > max_opts {
+        fail TokenError {
+            kind: .InvalidMessageLength { token: TOKEN_FEDAUTHINFO, length },
+            at: token_at,
+        }
+    }
+    let dir_end = 4u64 + count * 9u64
+    for _ in 0..count {
+        let _info_id = take_u8(src, mut at, body_end)?
+        let data_len = take_u32_le(src, mut at, body_end)?.to_u64()
+        let data_off = take_u32_le(src, mut at, body_end)?.to_u64()
+        if data_off > length || data_len > length - data_off
+            || (data_len > 0u64 && data_off < dir_end)
+        {
+            fail TokenError {
+                kind: .InvalidMessageLength { token: TOKEN_FEDAUTHINFO, length },
+                at: token_at,
+            }
+        }
+    }
+    body_end
 }
 
 /// Decode a LOGINACK token. Kept here for reuse by login-reply validation.

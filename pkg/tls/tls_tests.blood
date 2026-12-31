@@ -147,6 +147,68 @@ test "verified TLS accepts TLS 1.2, empty ALPN and rejects ALPN mismatch" {
     }
 }
 
+test "configurable ALPN accepts verified TLS without server ALPN echo while still verifying cert and SAN" {
+    provide { FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        std.sys.DnsTable.set("wrong.test", ["127.0.0.1"])
+        let ca = tlt_fixture("ca.pem")?
+        let other_ca = tlt_fixture("other_ca.pem")?
+
+        // Server does not echo ALPN; default require_alpn=true fails closed.
+        let (strict_srv, strict_port) = tlt_start_server(TLT_ECHO, "")?
+        defer { let _ = tlt_stop_server(move strict_srv) }
+        let strict_err = tlt_connect_failure("localhost", strict_port, ca.view_of(), Options { require_alpn: true })
+        assert strict_err.kind == .Protocol
+
+        // Same server with require_alpn=false accepts verified TLS 1.3 while offering tds/8.0.
+        let (flex_srv, flex_port) = tlt_start_server(TLT_ECHO, "")?
+        defer { assert tlt_stop_server(move flex_srv) == 0i64 }
+        {
+            let conn = connect_tls_with_ca(
+                "localhost",
+                flex_port,
+                ALPN_TDS,
+                ca.view_of(),
+                Options { require_alpn: false },
+            )?
+            defer conn.close()
+            let ping = std.bytes.of_str("tds8-no-alpn-echo")
+            conn.write_all(ping.view_of())?
+            let got = std.bytes.Bytes.zeroed(ping.len())
+            conn.read_exact(mut got.slice_mut(0u64, ping.len()))?
+            assert got.view_of().eq(ping.view_of())
+        }
+
+        // Same for TLS 1.2 without ALPN echo.
+        let (flex12_srv, flex12_port) = tlt_start_server(TLT_ECHO_TLS12, "")?
+        defer { assert tlt_stop_server(move flex12_srv) == 0i64 }
+        {
+            let conn = connect_tls_with_ca(
+                "localhost",
+                flex12_port,
+                ALPN_TDS,
+                ca.view_of(),
+                Options { require_alpn: false },
+            )?
+            defer conn.close()
+            let ping = std.bytes.of_str("tds8-tls12-no-alpn")
+            conn.write_all(ping.view_of())?
+            let got = std.bytes.Bytes.zeroed(ping.len())
+            conn.read_exact(mut got.slice_mut(0u64, ping.len()))?
+            assert got.view_of().eq(ping.view_of())
+        }
+
+        // require_alpn=false NEVER weakens SAN or CA certificate verification!
+        let (san_srv, san_port) = tlt_start_server(TLT_ECHO, "")?
+        defer { let _ = tlt_stop_server(move san_srv) }
+        assert tlt_connect_failure("wrong.test", san_port, ca.view_of(), Options { require_alpn: false }).kind == .Tls
+
+        let (ca_srv, ca_port) = tlt_start_server(TLT_ECHO, "")?
+        defer { let _ = tlt_stop_server(move ca_srv) }
+        assert tlt_connect_failure("localhost", ca_port, other_ca.view_of(), Options { require_alpn: false }).kind == .Tls
+    }
+}
+
 test "TLS verification rejects hostname mismatch, untrusted CA, invalid arguments and timeouts" {
     provide { FangTls, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess } {
         std.sys.DnsTable.set("localhost", ["127.0.0.1"])

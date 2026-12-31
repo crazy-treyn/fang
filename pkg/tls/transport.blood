@@ -13,11 +13,18 @@ pub const MAX_TIMEOUT_MS: u64 = 86_400_000u64
 pub const MAX_CA_BYTES: u64 = 4_194_304u64
 pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 16_777_216u64
 
-/// Transport deadlines. Both values must be in `1..=MAX_TIMEOUT_MS`.
+/// Transport deadlines and ALPN policy. Both timeouts must be in
+/// `1..=MAX_TIMEOUT_MS`.
+///
+/// When a non-empty `alpn` is supplied, the client always offers it in the TLS
+/// ClientHello. When `require_alpn` is true (default), the server must echo
+/// that exact ALPN protocol; when false, verified TLS 1.2/1.3 without an ALPN
+/// echo is accepted (a mismatched non-empty ALPN is still rejected).
 @derive(Copy, Eq, Show)
 pub struct Options {
     pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
     pub io_timeout_ms: u64 = DEFAULT_IO_TIMEOUT_MS
+    pub require_alpn: bool = true
 }
 
 /// Transport failure taxonomy. Every path fails closed.
@@ -352,11 +359,13 @@ priv fn connect_tls_inner(
     let alpn_bytes = std.bytes.of_str(alpn)
     let err = error_buffer()
     let kind = std.bytes.Bytes.zeroed(1u64).into_vec()
+    let require_alpn: u64 = if options.require_alpn { 1u64 } else { 0u64 }
     let handle = FangTls.connect(
         raw_fd,
         host_bytes.view_of(),
         ca_pem,
         alpn_bytes.view_of(),
+        require_alpn,
         rem_ms,
         options.io_timeout_ms,
         mut err,
@@ -447,11 +456,13 @@ priv fn upgrade_to_tls_inner(
     let alpn_bytes = std.bytes.of_str(alpn)
     let err = error_buffer()
     let kind = std.bytes.Bytes.zeroed(1u64).into_vec()
+    let require_alpn: u64 = if options.require_alpn { 1u64 } else { 0u64 }
     let upgraded = FangTls.upgrade(
         handle,
         host_bytes.view_of(),
         ca_pem,
         alpn_bytes.view_of(),
+        require_alpn,
         options.connect_timeout_ms,
         options.io_timeout_ms,
         mut err,

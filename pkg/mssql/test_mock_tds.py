@@ -13,6 +13,15 @@ Modes:
   7: strict TDS 8.0 + Entra + routing redirect host `localhost\\INSTANCE`
   8: strict TDS 8.0 + Entra + invalid routing host `\\INSTANCE`
   9: TDS 7.4 PRELOGIN ENCRYPT_REQUIRED + TDS-framed TLS upgrade + SQL login
+  10: strict TDS 8.0 + Entra with SESSIONSTATE + FEDAUTHINFO (any ALPN)
+  11: strict TDS 8.0 + Entra routing BEFORE LOGINACK without FEATUREEXTACK
+  12: TDS 7.4 Mandatory STARTTLS + Entra FEDAUTH (0x74000004)
+  13: TDS 7.4 Mandatory + Entra ENCRYPT_OFF; verifies LOGIN7 never sent in plaintext
+  14: TDS 7.4 Mandatory STARTTLS + Entra login failure echoing the token
+  15: 2-conn TDS 7.4-only server (drops StrictTds8 ClientHello, accepts MandatoryTds74 Entra)
+  16: TDS 7.4 Mandatory STARTTLS + Entra routing redirect (pre-LOGINACK, no FEATUREEXTACK)
+  17: strict TDS 8.0 + Entra proxy redirect with ENVCHANGE(Routing) + SESSIONSTATE + DONE only
+  18: 1-conn StrictTds8 drop (closes on ClientHello and exits 0)
 """
 import gzip
 import os
@@ -158,6 +167,74 @@ def push_done(out, status, cur_cmd, row_count):
     out += u8(0xFD) + u16le(status) + u16le(cur_cmd) + u64le(row_count)
 
 
+def push_session_state(out, seq_no=1, status=1, data=b"\x01\x02\xaa\xbb"):
+    body = u32le(seq_no) + u8(status) + data
+    out += u8(0xE4) + u32le(len(body)) + body
+
+
+def push_fedauthinfo(out):
+    sts = b"https://login.microsoftonline.com/common"
+    spn = b"https://database.windows.net/"
+    dir_len = 4 + 2 * 9
+    body = (
+        u32le(2)
+        + u8(1)
+        + u32le(len(sts))
+        + u32le(dir_len)
+        + u8(2)
+        + u32le(len(spn))
+        + u32le(dir_len + len(sts))
+        + sts
+        + spn
+    )
+    out += u8(0xEE) + u32le(len(body)) + body
+
+
+def parse_prelogin_options(payload):
+    opts = {}
+    pos = 0
+    while pos < len(payload):
+        tok = payload[pos]
+        if tok == 0xFF:
+            break
+        if pos + 5 > len(payload):
+            return None
+        off = (payload[pos + 1] << 8) | payload[pos + 2]
+        length = (payload[pos + 3] << 8) | payload[pos + 4]
+        if off + length > len(payload):
+            return None
+        opts[tok] = payload[off : off + length]
+        pos += 5
+    return opts
+
+
+def verify_entra_login7(login7, expected_tds_version, expected_echo=True):
+    if len(login7) < 94:
+        return None
+    tds_ver = struct.unpack_from("<I", login7, 4)[0]
+    if tds_ver != expected_tds_version:
+        return None
+    user_chars = struct.unpack_from("<H", login7, 42)[0]
+    pass_chars = struct.unpack_from("<H", login7, 46)[0]
+    if user_chars != 0 or pass_chars != 0:
+        return None
+    if (login7[27] & 0x10) == 0:
+        return None
+    ptr_off = struct.unpack_from("<H", login7, 56)[0]
+    if ptr_off + 4 > len(login7):
+        return None
+    feature_off = struct.unpack_from("<I", login7, ptr_off)[0]
+    if feature_off + 10 > len(login7) or login7[feature_off] != 0x02:
+        return None
+    expected_opts = 0x03 if expected_echo else 0x02
+    if login7[feature_off + 5] != expected_opts:
+        return None
+    token = extract_fed_token(login7)
+    if not token:
+        return None
+    return token
+
+
 def push_error_token(out, number, state, severity, message):
     body = u32le(number) + u8(state) + u8(severity)
     body += us_varchar(message) + b_varchar("") + b_varchar("") + u32le(1)
@@ -249,7 +326,7 @@ def ascii_query(payload):
     return "".join(out)
 
 
-def handle_sql_batch(sock, payload, state):
+def handle_sql_batch(sock, payload, state, include_session_state=False):
     req_txn = 0
     if len(payload) >= 18:
         req_txn = int.from_bytes(payload[10:18], "little")
@@ -301,22 +378,31 @@ def handle_sql_batch(sock, payload, state):
         push_error_token(resp, 208, 1, 16, "Invalid object name 'mock_bad'")
         push_done(resp, 0x0002, 0, 0)
     elif "select" in q:
-        push_select_int(resp, 42)
+        if include_session_state:
+            resp += u8(0x81) + u16le(1)
+            push_col(resp, "v", 0x38, b"")
+            resp += u8(0xD1) + u32le(42)
+            push_session_state(resp, seq_no=current_call + 1)
+            push_done(resp, 0x0010, 0x00C1, 1)
+        else:
+            push_select_int(resp, 42)
     elif "insert" in q or "update" in q or "delete" in q:
+        if include_session_state:
+            push_session_state(resp, seq_no=current_call + 1)
         push_done(resp, 0x0010, 0x00C3, 3)
     else:
         push_done(resp, 0x0000, 0, 0)
     write_tds_message(sock, 0x04, bytes(resp))
 
 
-def sql_loop(sock):
+def sql_loop(sock, include_session_state=False):
     state = {"txn": 0, "calls": 0}
     while True:
         msg_type, payload = read_tds_message(sock)
         if msg_type is None:
             return 0
         if msg_type == 0x01:
-            handle_sql_batch(sock, payload, state)
+            handle_sql_batch(sock, payload, state, include_session_state=include_session_state)
 
 
 def make_ssl_context(alpn):
@@ -471,7 +557,7 @@ def send_tds(sock, msg_type, payload):
         write_tds_message(sock, msg_type, payload)
 
 
-def run_sql_after_login(sock):
+def run_sql_after_login(sock, include_session_state=False):
     global write_tds_message
     # adapt send path for bio TLS
     orig = write_tds_message
@@ -480,19 +566,92 @@ def run_sql_after_login(sock):
             send_tds(s, t, p)
         write_tds_message = write_bio
     try:
-        return sql_loop(sock)
+        return sql_loop(sock, include_session_state=include_session_state)
     finally:
         write_tds_message = orig
+
+
+def serve_tds74_entra(conn, mode, redirect_port):
+    msg_type, pre_payload = read_tds_message(conn)
+    if msg_type != 0x12:
+        return 2
+    opts = parse_prelogin_options(pre_payload)
+    if opts is None or opts.get(0x01) != b"\x01" or opts.get(0x06) != b"\x01":
+        return 12
+    if mode == 13:
+        send_tds(conn, 0x04, build_prelogin_response(0, True))
+        conn.settimeout(1.0)
+        try:
+            data = conn.recv(4096)
+        except socket.timeout:
+            data = b""
+        if data:
+            return 3
+        return 0
+    send_tds(conn, 0x04, build_prelogin_response(1, True))
+    ctx = make_ssl_context("")
+    bio = BioTls(conn, ctx, framed=True)
+    try:
+        bio.handshake()
+    except Exception:
+        return 4
+    adapter = ConnAdapter(bio)
+    msg_type, login7 = read_tds_message(adapter)
+    if msg_type != 0x10:
+        return 5
+    token = verify_entra_login7(login7, 0x74000004, expected_echo=True)
+    if not token:
+        return 13
+    if mode == 14:
+        reply = build_login_reply(False, True, None, 0, f"Login failed for token {token}")
+        send_tds(adapter, 0x04, reply)
+        return 0
+    if mode == 16:
+        out = bytearray()
+        push_routing_envchange(out, redirect_port, "localhost")
+        push_loginack(out, False)
+        push_session_state(out, seq_no=1)
+        push_done(out, 0x0000, 0, 0)
+        send_tds(adapter, 0x04, bytes(out))
+        return 0
+    out = bytearray()
+    push_loginack(out, False)
+    push_feature_ext_ack(out)
+    push_session_state(out, seq_no=1)
+    push_done(out, 0x0000, 0, 0)
+    send_tds(adapter, 0x04, bytes(out))
+    return run_sql_after_login(adapter, include_session_state=True)
 
 
 def serve(mode, redirect_port, alpn):
     lfd = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     lfd.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     lfd.bind(("127.0.0.1", 0))
-    lfd.listen(1)
+    lfd.listen(4 if mode == 15 else 1)
     port = lfd.getsockname()[1]
     print(port, flush=True)
     lfd.settimeout(8.0)
+    if mode == 15:
+        try:
+            conn1, _ = lfd.accept()
+            conn1.settimeout(8.0)
+            first = conn1.recv(1)
+            conn1.close()
+            if not first or first[0] != 0x16:
+                return 15
+            conn2, _ = lfd.accept()
+            conn2.settimeout(8.0)
+            try:
+                return serve_tds74_entra(conn2, 12, redirect_port)
+            finally:
+                try:
+                    conn2.close()
+                except Exception:
+                    pass
+        except Exception:
+            return 1
+        finally:
+            lfd.close()
     try:
         conn, _ = lfd.accept()
     except Exception:
@@ -501,6 +660,9 @@ def serve(mode, redirect_port, alpn):
         lfd.close()
     conn.settimeout(8.0)
     try:
+        if mode == 18:
+            first = conn.recv(1)
+            return 0 if (first and first[0] == 0x16) else 18
         if mode == 0:
             msg_type, _ = read_tds_message(conn)
             if msg_type != 0x12:
@@ -532,6 +694,8 @@ def serve(mode, redirect_port, alpn):
                 return 5
             send_tds(adapter, 0x04, build_login_reply(False, False, None, 0, None))
             return run_sql_after_login(adapter)
+        if mode in (12, 13, 14, 16):
+            return serve_tds74_entra(conn, mode, redirect_port)
         # Strict TDS 8.0: TLS first.
         ctx = make_ssl_context(alpn)
         try:
@@ -542,7 +706,7 @@ def serve(mode, redirect_port, alpn):
         msg_type, _ = read_tds_message(tls)
         if msg_type != 0x12:
             return 7
-        fed = mode in (2, 3, 4, 6, 7, 8)
+        fed = mode in (2, 3, 4, 6, 7, 8, 10, 11, 17)
         send_tds(tls, 0x04, build_prelogin_response(2, fed))
         msg_type, login7 = read_tds_message(tls)
         if msg_type != 0x10:
@@ -551,6 +715,33 @@ def serve(mode, redirect_port, alpn):
             token = extract_fed_token(login7) or ""
             reply = build_login_reply(True, True, None, 0, f"Login failed for token {token}")
             send_tds(tls, 0x04, reply)
+            return 0
+        if mode == 10:
+            if not verify_entra_login7(login7, 0x08000000, expected_echo=True):
+                return 14
+            out = bytearray()
+            push_fedauthinfo(out)
+            push_session_state(out, seq_no=1)
+            push_loginack(out, True)
+            push_feature_ext_ack(out)
+            push_session_state(out, seq_no=2)
+            push_done(out, 0x0000, 0, 0)
+            send_tds(tls, 0x04, bytes(out))
+            return sql_loop(tls, include_session_state=True)
+        if mode == 11:
+            out = bytearray()
+            push_routing_envchange(out, redirect_port, "localhost")
+            push_loginack(out, True)
+            push_session_state(out, seq_no=1)
+            push_done(out, 0x0000, 0, 0)
+            send_tds(tls, 0x04, bytes(out))
+            return 0
+        if mode == 17:
+            out = bytearray()
+            push_routing_envchange(out, redirect_port, "localhost")
+            push_session_state(out, seq_no=1)
+            push_done(out, 0x0000, 0, 0)
+            send_tds(tls, 0x04, bytes(out))
             return 0
         routing_host = None
         if mode == 3:

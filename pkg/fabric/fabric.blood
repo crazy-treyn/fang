@@ -1,23 +1,54 @@
-/// Microsoft Fabric Warehouse configuration, strict TDS 8.0 open, error
-/// classification, retry helper and T-SQL metadata/clone helpers.
+/// Microsoft Fabric Warehouse configuration, verified TDS 8.0 / Mandatory
+/// TDS 7.4 Entra open, error classification, retry helper and T-SQL
+/// metadata/clone helpers.
 namespace fang.fabric
 
-/// Fabric Warehouse connection settings. The driver always uses strict
-/// TDS 8.0 with ALPN `tds/8.0` and an Entra access token; there is no option
-/// to downgrade TLS or use SQL authentication.
+/// Transport encryption policy for Microsoft Fabric Warehouse connections.
+///
+/// Every mode enforces verified TLS 1.2+ with certificate chain, SAN hostname,
+/// and SNI verification; plaintext credentials and tokens are never possible.
+///
+/// - `StrictTds8`: TLS 1.2/1.3 first offering ALPN `tds/8.0`, then encrypted
+///   PRELOGIN and TDS 8.0 Entra FEDAUTH LOGIN7 (`0x08000000`).
+/// - `MandatoryTds74`: TDS 7.4 PRELOGIN (`ENCRYPT_ON`, `FEDAUTHREQUIRED=0x01`),
+///   then verified TLS 1.2+ STARTTLS upgrade, then TDS 7.4 Entra FEDAUTH
+///   LOGIN7 (`0x74000004`) ONLY after TLS succeeds.
+/// - `Auto` (default): tries `StrictTds8` first; if the initial TDS 8.0
+///   handshake fails before any credentials are sent (e.g. a gateway that only
+///   speaks TDS 7.4 `Encrypt=Mandatory`), falls back to `MandatoryTds74`.
+///   Never falls back on certificate/SAN failures, auth errors, or after LOGIN7.
+@derive(Copy, Eq, Show)
+pub enum EncryptionMode {
+    StrictTds8
+    MandatoryTds74
+    Auto
+}
+
+/// Fabric Warehouse connection settings. The driver always enforces verified
+/// TLS 1.2+ (certificate chain + SAN hostname + SNI) and Entra access-token
+/// FEDAUTH; there is no option to downgrade to plaintext or SQL authentication.
 ///
 /// `warehouse` is sent as the LOGIN7 InitialCatalog so the session lands
 /// directly in the target warehouse (the May 2026 deterministic behavior and
 /// the only fully auditable connection mode). Use [[use_warehouse]] when a
 /// session must switch catalogs explicitly with `USE [Warehouse]`.
+///
+/// `encryption` defaults to `Auto` (TDS 8.0 strict first, safe pre-auth
+/// fallback to TDS 7.4 `MandatoryTds74`). `require_alpn` defaults to `false`
+/// (client always offers ALPN `tds/8.0` on TDS 8.0, accepting verified TLS
+/// 1.2/1.3 even if a Fabric gateway omits ALPN echo; set `true` to require the
+/// server to echo `tds/8.0`).
 pub struct Config {
     pub host: str
     pub port: u16 = 1433u16
     pub warehouse: str
     pub access_token: str
+    pub encryption: EncryptionMode = .Auto
+    pub require_alpn: bool = false
     pub ca_pem: str = ""
     pub app_name: str = "fang"
     pub follow_routing: bool = true
+    pub max_redirects: u32 = 4u32
     pub limits: fang.core.Limits = fang.core.Limits {}
 }
 
@@ -48,16 +79,21 @@ priv fn valid_token(token: str) -> bool {
 }
 
 priv fn mssql_config(config: Config) -> fang.mssql.Config {
+    let encryption: fang.mssql.EncryptionMode = match config.encryption {
+        .StrictTds8 | .Auto => .StrictTds8,
+        .MandatoryTds74 => .MandatoryTds74,
+    }
     fang.mssql.Config {
         host: config.host.clone(),
         port: config.port,
         database: config.warehouse.clone(),
         auth: fang.mssql.Auth.EntraToken { token: config.access_token.clone() },
-        encryption: .StrictTds8,
+        encryption,
+        require_alpn: config.require_alpn,
         ca_pem: config.ca_pem.clone(),
         app_name: config.app_name.clone(),
         follow_routing: config.follow_routing,
-        max_redirects: 4u32,
+        max_redirects: config.max_redirects,
         limits: config.limits,
     }
 }
@@ -92,20 +128,30 @@ priv fn scrub_token_error(e: fang.core.Error, token: str) -> fang.core.Error {
     fang.core.Error.sanitized(safe)
 }
 
-/// Open a Fabric Warehouse session using strict TDS 8.0 + Entra FEDAUTH.
+/// Open a Fabric Warehouse session using verified TLS 1.2+ and Entra FEDAUTH.
 ///
-/// ALPN `tds/8.0`, verified TLS 1.2+, and `EntraToken` are always enforced by
-/// construction. Gateway ENVCHANGE routing redirects are followed when
-/// `config.follow_routing` is true. Any token appearing in an error is
-/// replaced with `<redacted>`.
+/// Follows `config.encryption` (`Auto` default: `StrictTds8` first with safe
+/// pre-auth fallback to `MandatoryTds74`, or explicit `StrictTds8` /
+/// `MandatoryTds74`). Certificate chain, SAN hostname, SNI, TLS 1.2+, and
+/// `EntraToken` are always enforced by construction. Gateway ENVCHANGE routing
+/// redirects are followed when `config.follow_routing` is true. Any token
+/// appearing in an error is replaced with `<redacted>`.
 pub fn open(config: Config) -> fang.mssql.Session
     needs { fang.tls.FangTls, std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { fang.core.Error } {
-    config.check()?
     let token = config.access_token.clone()
-    let mssql = mssql_config(config)
-    fang.mssql.open(mssql) catch {
+    config.check() catch {
         e => fail scrub_token_error(e, token),
+    }
+    let mode = config.encryption
+    let mssql = mssql_config(config)
+    match mode {
+        .Auto => fang.mssql.open_strict_or_mandatory(mssql) catch {
+            e => fail scrub_token_error(e, token),
+        },
+        .StrictTds8 | .MandatoryTds74 => fang.mssql.open(mssql) catch {
+            e => fail scrub_token_error(e, token),
+        },
     }
 }
 
